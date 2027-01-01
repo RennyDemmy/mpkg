@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# install-mpkg.sh - System-Wide Installer for mpkg v1.2.0
+# install-mpkg.sh - System-Wide Installer for mpkg v1.3.0
 # Installs mpkg into /usr/bin, /etc/mpkg, /var/lib/mpkg, /var/cache/mpkg,
 # /srv/mpkg-user, Bash completions, man page, and PackageKit helper.
-# Enables Debian repos by default for automatic dependency resolution.
+# Defaults to Debian unstable (sid) for dependency resolution.
 # Converts every downloaded/local .deb to .mck before installing/running it.
 # Zero dependency on apt, dpkg, rpm, pacman, or any other package manager.
 # ==============================================================================
@@ -38,7 +38,7 @@ Usage: sudo $0 [options]
 
 Options:
   --no-user-repo      Skip creating ${USER_REPO_DIR}
-  --no-debian         Do not enable Debian repos in ${ETC_DIR}/repos.conf
+  --no-debian         Do not enable Debian unstable repo in ${ETC_DIR}/repos.conf
   --uninstall         Remove system-wide mpkg installation (keeps /etc/mpkg & /var/lib/mpkg)
   -h, --help          Show this help message
 EOF
@@ -81,6 +81,9 @@ fi
 if (( ${#missing[@]} > 0 )); then
     die "Missing required base tools: ${missing[*]}"
 fi
+if ! command -v xz >/dev/null 2>&1; then
+    warn "'xz' not found (optional). Install xz-utils for faster Debian Packages.xz fetching; falling back to Packages.gz."
+fi
 
 # Detect default multilib Debian arch pair for repos.conf
 detect_debian_arches() {
@@ -121,14 +124,14 @@ cat > "$BIN_PATH" <<'__MPKG_SCRIPT__'
 # ==============================================================================
 # mpkg - Standalone Pure-Bash Package Management System
 # Zero dependency on apt, dpkg, pacman, rpm, or any other package manager.
-# Pulls dependencies from Debian APT repos automatically when needed.
+# Defaults to Debian unstable (sid) for dependency resolution.
 # Converts every downloaded or local .deb file to .mck before running it.
 # Uses only standard POSIX/GNU tools: bash, ar, tar, awk, sed, grep, find,
 # sha256sum, gzip (optional: xz, zstd), curl (or wget).
 # ==============================================================================
 set -Eeuo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 SEP=$'\x1f'
 
 # --- Defaults -----------------------------------------------------------------
@@ -159,7 +162,15 @@ mktmpdir() {
 }
 
 safe_filename() {
-    printf '%s' "$1" | sed 's|[/:[:space:]]|-|g'
+    printf '%s' "$1" | sed 's|[/:|[:space:]]|-|g'
+}
+
+trim() {
+    local s="$1"
+    s="${s//$'\r'/}"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
 }
 
 # --- Logging ------------------------------------------------------------------
@@ -214,11 +225,10 @@ init_paths() {
             darches="${darches% all}"
             cat > "$REPO_CONF" <<EOF
 # mpkg repository configuration
-# Format: type|name|url|suite|component|arches
+# Format: type|name|url|suite|component(s)|arches
 #   type: main (maintainer/Debian) or user (user uploads)
-main|debian-main|http://deb.debian.org/debian|stable|main|${darches}
-main|debian-updates|http://deb.debian.org/debian|stable-updates|main|${darches}
-main|debian-security|http://security.debian.org/debian-security|stable-security|main|${darches}
+#   Note: Debian unstable (sid) does not have -updates or -security suites.
+main|debian-unstable|http://deb.debian.org/debian|unstable|main|${darches}
 user|local-user|file:///srv/mpkg-user|/|main|${darches} all
 EOF
         fi
@@ -332,7 +342,6 @@ unpack_pkg_archive() {
     [[ -f "$outdir/control/control" ]] || die "Missing control file inside $pkgfile"
 }
 
-# Reads RFC822/Deb822 control fields including folded multi-line continuations
 control_get() {
     local file="$1" field="$2"
     awk -v f="$field" '
@@ -378,7 +387,6 @@ resolve_abs_path() {
 }
 
 # Parallel-safe helper: converts any .deb file into a verified .mck archive.
-# Cleans up its own temp directory before returning (no global TMP_DIRS mutation).
 convert_deb_quiet() {
     local src_deb="$1" dst_mck="$2" orig_name="${3:-$(basename "$src_deb")}"
     [[ -f "$src_deb" ]] || return 1
@@ -454,10 +462,9 @@ download_one() {
     elif command -v curl >/dev/null 2>&1; then
         curl -fSLsS --retry 2 --connect-timeout 15 -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
     else
-        wget -q --timeout=15 -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+        wget -T 15 -t 2 -nv -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
     fi
 
-    # Verify SHA256 against the original downloaded file (before .deb -> .mck conversion)
     if [[ -n "$expected_sha" ]]; then
         local actual_sha
         actual_sha="$(sha256sum "$tmp" | awk '{print $1}')"
@@ -468,7 +475,6 @@ download_one() {
         fi
     fi
 
-    # Automatically convert every downloaded .deb into .mck before caching/running
     local clean_url="${url%%\?*}"
     local needs_convert=0
     if [[ "$clean_url" == *.[dD][eE][bB] ]]; then
@@ -537,6 +543,56 @@ parallel_download() {
     done
 
     return "$failed"
+}
+
+# Tries Packages.xz -> Packages.gz -> Packages for a single repo index directory
+download_index_one() {
+    local base_idx="$1" dest_raw="$2" label="$3"
+    base_idx="${base_idx%/}"
+
+    local candidates=()
+    if command -v xz >/dev/null 2>&1; then
+        candidates+=("${base_idx}/Packages.xz")
+    fi
+    candidates+=("${base_idx}/Packages.gz" "${base_idx}/Packages")
+
+    local u tmp errlog="${dest_raw}.err"
+    : > "$errlog"
+    for u in "${candidates[@]}"; do
+        tmp="${dest_raw}.part"
+        rm -f "$tmp"
+        if [[ "$u" == file://* ]]; then
+            local fpath="${u#file://}"
+            if [[ -f "$fpath" ]] && cp -f "$fpath" "$tmp" 2>>"$errlog"; then
+                mv -f "$tmp" "$dest_raw"
+                rm -f "$errlog"
+                info "Fetched index: $label ($u)"
+                return 0
+            fi
+        elif command -v curl >/dev/null 2>&1; then
+            if curl -fSLsS --retry 2 --connect-timeout 15 -o "$tmp" "$u" 2>>"$errlog" && [[ -s "$tmp" ]]; then
+                mv -f "$tmp" "$dest_raw"
+                rm -f "$errlog"
+                info "Fetched index: $label ($u)"
+                return 0
+            fi
+        else
+            if wget -T 15 -t 2 -nv -O "$tmp" "$u" 2>>"$errlog" && [[ -s "$tmp" ]]; then
+                mv -f "$tmp" "$dest_raw"
+                rm -f "$errlog"
+                info "Fetched index: $label ($u)"
+                return 0
+            fi
+        fi
+        rm -f "$tmp"
+    done
+
+    warn "Failed to fetch index for ${label} (base: ${base_idx})"
+    if [[ -s "$errlog" ]]; then
+        tail -n 3 "$errlog" | sed 's/^/  /' >&2
+    fi
+    rm -f "$errlog"
+    return 1
 }
 
 # --- Package Format Commands (.mck / .deb) ------------------------------------
@@ -633,6 +689,13 @@ cmd_info() {
 }
 
 # --- Repository Management (main/Debian & user, APT-compatible) ---------------
+is_known_arch() {
+    case "$1" in
+        amd64|i386|arm64|armhf|armel|riscv64|ppc64el|s390x|mips*|all) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 cmd_repo_list() {
     [[ -f "$REPO_CONF" ]] || return 0
     awk -F'|' '
@@ -641,27 +704,110 @@ cmd_repo_list() {
     ' "$REPO_CONF"
 }
 
+# Accepts flexible formats:
+#   --repo-add main sid http://deb.debian.org/debian unstable main
+#   --repo-add main sid http://deb.debian.org/debian unstable "main contrib non-free" "amd64 i386"
+#   --repo-add main sid http://deb.debian.org/debian/dists/unstable/main
+#   --repo-add main sid http://deb.debian.org/debian/dists/unstable/main/binary-amd64
+#   --repo-add main sid "deb http://deb.debian.org/debian unstable main"
 cmd_repo_add() {
-    local rtype="${1:-}" name="${2:-}" url="${3:-}" suite="${4:-/}" comp="${5:-main}" arches="${6:-}"
+    local rtype="${1:-}" name="${2:-}" url="${3:-}"
+    shift 3 2>/dev/null || true
+
     [[ "$rtype" == "main" || "$rtype" == "user" ]] || die "Repo type must be 'main' or 'user'"
-    [[ -n "$name" && -n "$url" ]] || die "Usage: --repo-add <main|user> <name> <url> [suite] [component] [arches]"
+    [[ -n "$name" && -n "$url" ]] || \
+        die "Usage: --repo-add <main|user> <name> <url> [suite] [component(s)] [arches]"
+
+    name="$(safe_filename "$(trim "$name")")"
+    url="$(trim "$url")"
+    local suite="" comp="" arches=""
+
+    # Support quoted APT sources.list line: "deb [options] http://... suite comp..."
+    if [[ "$url" == deb\ * ]]; then
+        local line="${url#deb }"
+        line="$(printf '%s' "$line" | sed -E 's/^\[[^]]*\][[:space:]]*//')"
+        read -r url suite comp <<< "$line"
+    else
+        suite="${1:-}"
+        shift || true
+        if (( $# > 0 )); then
+            # Distinguish trailing arches from components
+            local extra_comps=() extra_arches=() tok
+            for tok in "$@"; do
+                local sub
+                for sub in $tok; do
+                    if (( ${#extra_comps[@]} > 0 )) && is_known_arch "$sub"; then
+                        extra_arches+=("$sub")
+                    else
+                        extra_comps+=("$sub")
+                    fi
+                done
+            done
+            comp="${extra_comps[*]:-}"
+            arches="${extra_arches[*]:-}"
+        fi
+    fi
+
+    # Strip trailing /Packages(.xz|.gz)? if user pasted an index file URL directly
+    url="$(printf '%s' "$url" | sed -E 's|/Packages(\.(xz|gz|bz2|zst))?$||')"
+    url="${url%/}"
+
+    # Auto-parse full /dists/<suite>/<component>/binary-<arch> URLs
+    if [[ "$url" == */dists/* ]]; then
+        local base_part="${url%%/dists/*}"
+        local rest="${url#*/dists/}"
+        rest="${rest#/}"
+        local p1="" p2="" p3=""
+        IFS='/' read -r p1 p2 p3 _ <<< "$rest"
+        url="${base_part%/}"
+        [[ -z "$suite" && -n "$p1" ]] && suite="$p1"
+        [[ -z "$comp"  && -n "$p2" ]] && comp="$p2"
+        if [[ -z "$arches" && "$p3" == binary-* ]]; then
+            arches="${p3#binary-}"
+        fi
+    fi
+
+    # Default suite if omitted: Debian mirrors default to unstable, others to flat "/"
+    if [[ -z "$suite" ]]; then
+        if [[ "$url" =~ debian\.org/debian$ || "$url" =~ /debian$ ]]; then
+            suite="unstable"
+            info "No suite specified for Debian URL; defaulting to 'unstable'"
+        else
+            suite="/"
+        fi
+    fi
+    suite="$(trim "$suite")"
+    if [[ "$suite" != "/" ]]; then
+        suite="${suite#/}"
+        suite="${suite%/}"
+    fi
+
+    comp="$(trim "${comp:-main}")"
+    comp="${comp#/}"
+    comp="${comp%/}"
+    [[ -z "$comp" ]] && comp="main"
+
     if [[ -z "$arches" ]]; then
         arches="$(get_active_arches)"
-        arches="${arches% all}"
+        if [[ "$suite" != "/" ]]; then
+            arches="${arches% all}"
+        fi
     fi
-    url="${url%/}"
+    arches="$(trim "$arches")"
+
     local tmp
     tmp="$(mktmpdir)/repos.conf"
     awk -F'|' -v n="$name" '$2 != n { print }' "$REPO_CONF" > "$tmp"
     printf '%s|%s|%s|%s|%s|%s\n' "$rtype" "$name" "$url" "$suite" "$comp" "$arches" >> "$tmp"
     mv -f "$tmp" "$REPO_CONF"
     chmod 0644 "$REPO_CONF"
-    info "Added $rtype repo '$name' -> $url"
+    info "Added $rtype repo '$name' -> $url (suite=$suite comp=$comp arches=$arches)"
 }
 
 cmd_repo_rm() {
     local name="${1:-}"
     [[ -n "$name" ]] || die "Usage: --repo-rm <name>"
+    name="$(safe_filename "$(trim "$name")")"
     local tmp
     tmp="$(mktmpdir)/repos.conf"
     awk -F'|' -v n="$name" '$2 != n { print }' "$REPO_CONF" > "$tmp"
@@ -719,33 +865,47 @@ cmd_repo_upload() {
 
 cmd_repo_update() {
     local filter_type="${1:-}"
-    local work dl_queue raw_entries=()
+    local work raw_entries=()
     work="$(mktmpdir)"
-    dl_queue="$work/queue"
-    : > "$dl_queue"
 
     local active_arches
     active_arches="$(get_active_arches)"
 
     local rtype name url suite comp arches
-    while IFS='|' read -r rtype name url suite comp arches; do
-        [[ -z "$rtype" || "$rtype" =~ ^[[:space:]]*# ]] && continue
+    while IFS='|' read -r rtype name url suite comp arches || [[ -n "${rtype:-}" ]]; do
+        rtype="$(trim "${rtype:-}")"
+        [[ -z "$rtype" || "$rtype" == \#* ]] && continue
         [[ -n "$filter_type" && "$rtype" != "$filter_type" ]] && continue
+
+        name="$(safe_filename "$(trim "${name:-repo}")")"
+        url="$(trim "${url:-}")"
+        url="$(printf '%s' "$url" | sed -E 's|/Packages(\.(xz|gz|bz2|zst))?$||')"
         url="${url%/}"
-        [[ -z "$arches" ]] && arches="$active_arches"
+        [[ -z "$url" ]] && continue
+
+        suite="$(trim "${suite:-/}")"
+        comp="$(trim "${comp:-main}")"
+        [[ -z "$comp" ]] && comp="main"
+        arches="$(trim "${arches:-$active_arches}")"
 
         if [[ "$suite" == "/" || -z "$suite" ]]; then
             local dest_raw="$work/${rtype}_${name}_flat.idx"
-            printf '%s|%s|\n' "${url}/Packages.gz" "$dest_raw" >> "$dl_queue"
-            raw_entries+=("${rtype}|${name}|${url}|flat|${dest_raw}|${url}")
+            raw_entries+=("${rtype}|${name}|${url}|flat|${dest_raw}|${url}|${rtype}/${name}")
         else
-            local arch
-            for arch in $arches; do
-                [[ "$arch" == "all" ]] && continue
-                local dest_raw="$work/${rtype}_${name}_${arch}.idx"
-                local base_idx="${url}/dists/${suite}/${comp}/binary-${arch}"
-                printf '%s|%s|\n' "${base_idx}/Packages.gz" "$dest_raw" >> "$dl_queue"
-                raw_entries+=("${rtype}|${name}|${url}|${arch}|${dest_raw}|${base_idx}")
+            suite="${suite#/}"
+            suite="${suite%/}"
+            local c arch safe_c
+            for c in $comp; do
+                c="${c#/}"
+                c="${c%/}"
+                safe_c="$(safe_filename "$c")"
+                for arch in $arches; do
+                    [[ "$arch" == "all" ]] && continue
+                    local dest_raw="$work/${rtype}_${name}_${safe_c}_${arch}.idx"
+                    local base_idx="${url}/dists/${suite}/${c}/binary-${arch}"
+                    local label="${rtype}/${name} (${suite}/${c}/${arch})"
+                    raw_entries+=("${rtype}|${name}|${url}|${safe_c}_${arch}|${dest_raw}|${base_idx}|${label}")
+                done
             done
         fi
     done < "$REPO_CONF"
@@ -756,48 +916,54 @@ cmd_repo_update() {
     fi
 
     info "Updating ${#raw_entries[@]} repository index(es) with $JOBS parallel jobs..."
-    if ! parallel_download < "$dl_queue"; then
-        local fb_queue="$work/fb_queue"
-        local entry rtype2 name2 url2 tag dest_raw base_idx
 
-        if command -v xz >/dev/null 2>&1; then
-            : > "$fb_queue"
-            for entry in "${raw_entries[@]}"; do
-                IFS='|' read -r rtype2 name2 url2 tag dest_raw base_idx <<< "$entry"
-                if [[ ! -f "$dest_raw" ]]; then
-                    printf '%s|%s|\n' "${base_idx}/Packages.xz" "$dest_raw" >> "$fb_queue"
-                fi
-            done
-            [[ -s "$fb_queue" ]] && { parallel_download < "$fb_queue" || true; }
-        fi
-
-        : > "$fb_queue"
-        for entry in "${raw_entries[@]}"; do
-            IFS='|' read -r rtype2 name2 url2 tag dest_raw base_idx <<< "$entry"
-            if [[ ! -f "$dest_raw" ]]; then
-                printf '%s|%s|\n' "${base_idx}/Packages" "$dest_raw" >> "$fb_queue"
-            fi
-        done
-        [[ -s "$fb_queue" ]] && { parallel_download < "$fb_queue" || true; }
+    local pids=()
+    local has_wait_n=0
+    if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+        has_wait_n=1
     fi
 
-    local entry rtype2 name2 url2 tag dest_raw base_idx out_list ok_count=0
+    local entry rtype2 name2 url2 tag dest_raw base_idx label
     for entry in "${raw_entries[@]}"; do
-        IFS='|' read -r rtype2 name2 url2 tag dest_raw base_idx <<< "$entry"
+        IFS='|' read -r rtype2 name2 url2 tag dest_raw base_idx label <<< "$entry"
+        download_index_one "$base_idx" "$dest_raw" "$label" &
+        pids+=("$!")
+
+        if (( ${#pids[@]} >= JOBS )); then
+            if (( has_wait_n == 1 )); then
+                wait -n || true
+                local alive=() p
+                for p in "${pids[@]}"; do
+                    kill -0 "$p" 2>/dev/null && alive+=("$p")
+                done
+                pids=("${alive[@]}")
+            else
+                wait "${pids[0]}" || true
+                pids=("${pids[@]:1}")
+            fi
+        fi
+    done
+
+    local p
+    for p in "${pids[@]:-}"; do
+        wait "$p" || true
+    done
+
+    local out_list ok_count=0
+    for entry in "${raw_entries[@]}"; do
+        IFS='|' read -r rtype2 name2 url2 tag dest_raw base_idx label <<< "$entry"
         if [[ -f "$dest_raw" ]]; then
             out_list="${LISTS_DIR}/${rtype2}_${name2}_${tag}.Packages"
-            if gzip -t "$dest_raw" 2>/dev/null; then
-                gzip -dc "$dest_raw" > "$out_list"
-            elif command -v xz >/dev/null 2>&1 && xz -t "$dest_raw" 2>/dev/null; then
+            if command -v xz >/dev/null 2>&1 && xz -t "$dest_raw" 2>/dev/null; then
                 xz -dc "$dest_raw" > "$out_list"
+            elif gzip -t "$dest_raw" 2>/dev/null; then
+                gzip -dc "$dest_raw" > "$out_list"
             else
                 cp -f "$dest_raw" "$out_list"
             fi
             printf '%s\n' "$url2" > "${out_list}.url"
             chmod 0644 "$out_list" "${out_list}.url"
             ok_count=$((ok_count + 1))
-        else
-            warn "Failed to fetch index for ${rtype2}/${name2} (${tag})"
         fi
     done
 
@@ -815,7 +981,7 @@ ensure_debian_lists_loaded() {
         fi
     done
     if [[ -w "$LISTS_DIR" ]] && grep -Eq '^[[:space:]]*main\|' "$REPO_CONF" 2>/dev/null; then
-        info "No main/Debian repo index cached yet — pulling Debian indexes..."
+        info "No main/Debian repo index cached yet — pulling Debian unstable indexes..."
         _DEBIAN_AUTO_UPDATED=1
         cmd_repo_update "main" || warn "Could not reach Debian repo (continuing offline)"
     else
@@ -961,7 +1127,7 @@ cmd_list_installed() {
     done
 }
 
-# --- Dependency Resolution (pulls from Debian main + user repos) --------------
+# --- Dependency Resolution (pulls from Debian unstable + user repos) ----------
 declare -A _VISITED=()
 _INSTALL_ORDER=()
 _DOWNLOAD_QUEUE=()
@@ -1044,7 +1210,6 @@ resolve_deps_recursive() {
         resolve_dep_string "$deps"
     fi
 
-    # Always cache downloaded packages as .mck (download_one converts .deb -> .mck)
     local cache_file="${CACHE_DIR}/$(safe_filename "${pname}_${ver}_${arch}").mck"
     local dl_url="${base_url%/}/${filename#/}"
 
@@ -1093,7 +1258,6 @@ install_archive_file() {
     magic="$(head -c 7 "$pkgfile" 2>/dev/null || true)"
     [[ "$magic" == "!<arch>" ]] || die "Not a valid .deb/.mck archive: $pkgfile"
 
-    # Guarantee every .deb (or non-.mck archive) is converted to .mck before running
     if [[ "$pkgfile" == *.[dD][eE][bB] ]] || ! ar t "$pkgfile" 2>/dev/null | grep -qx 'mpkg-meta'; then
         local orig_base conv_mck conv_work
         orig_base="$(basename "$pkgfile")"
@@ -1418,7 +1582,6 @@ cmd_upgrade() {
     for p in "${to_upgrade[@]}"; do
         entry="$(lookup_pkg_in_repos "$p")"
         IFS="$SEP" read -r rtype rname base_url pname repo_ver arch filename sha deps desc <<< "$entry"
-        # Always cache upgraded packages as .mck (download_one converts .deb -> .mck)
         local cache_file="${CACHE_DIR}/$(safe_filename "${pname}_${repo_ver}_${arch}").mck"
         local dl_url="${base_url%/}/${filename#/}"
         [[ -f "$cache_file" ]] || _DOWNLOAD_QUEUE+=("${dl_url}|${cache_file}|${sha}")
@@ -1531,7 +1694,7 @@ usage() {
 mpkg v${VERSION} - Standalone pure-Bash package manager
 
 Usage:
-  mpkg -b <pkg|file.deb|file.mck>...   Binary install (converts .deb -> .mck, pulls Debian deps)
+  mpkg -b <pkg|file.deb|file.mck>...   Binary install (converts .deb -> .mck, pulls Debian unstable deps)
   mpkg -s <pkg|script|tarball|dir>...  Source compile (no-dep bash build)
   mpkg -r <pkg>...                     Remove package (keep config files)
   mpkg -R <pkg>...                     Purge package (remove everything)
@@ -1547,7 +1710,7 @@ Options:
 
 Repository & Package Format Tools:
   --repo-list                          List configured main & user repos
-  --repo-add <main|user> <name> <url> [suite] [component] [arches]
+  --repo-add <main|user> <name> <url> [suite] [component(s)] [arches]
   --repo-rm <name>                     Remove a repository
   --repo-index <dir>                   Build APT-compatible Packages index
   --repo-upload <file> <dir|http_url>  Upload .mck/.deb to a user repo
@@ -1660,38 +1823,41 @@ package() {
 __EXAMPLE_EOF__
 chmod 0644 "${EXAMPLE_DIR}/hello.mckbuild"
 
-# --- System Repo Config (with Debian repos enabled for dependencies) ----------
+# --- System Repo Config (Debian unstable / sid by default) --------------------
 if [[ ! -f "${ETC_DIR}/repos.conf" ]]; then
     info "Creating system config -> ${ETC_DIR}/repos.conf"
     cat > "${ETC_DIR}/repos.conf" <<EOF
 # mpkg system repository configuration
-# Format: type|name|url|suite|component|arches
+# Format: type|name|url|suite|component(s)|arches
 #   type: main (maintainer / Debian) or user (user uploads)
-#   suite: e.g. stable, stable-updates, or "/" for a flat repo
+#   Note: Debian unstable (sid) does not use -updates or -security suites.
 EOF
     if (( ENABLE_DEBIAN == 1 )); then
-        cat >> "${ETC_DIR}/repos.conf" <<EOF
-main|debian-main|http://deb.debian.org/debian|stable|main|${DEBIAN_ARCHES}
-main|debian-updates|http://deb.debian.org/debian|stable-updates|main|${DEBIAN_ARCHES}
-main|debian-security|http://security.debian.org/debian-security|stable-security|main|${DEBIAN_ARCHES}
-EOF
+        printf 'main|debian-unstable|http://deb.debian.org/debian|unstable|main|%s\n' "$DEBIAN_ARCHES" >> "${ETC_DIR}/repos.conf"
     fi
     if (( CREATE_USER_REPO == 1 )); then
         printf 'user|local-user|file://%s|/|main|%s all\n' "$USER_REPO_DIR" "$DEBIAN_ARCHES" >> "${ETC_DIR}/repos.conf"
     fi
     chmod 0644 "${ETC_DIR}/repos.conf"
-elif (( ENABLE_DEBIAN == 1 )) && ! grep -Eq '^[[:space:]]*main\|' "${ETC_DIR}/repos.conf"; then
-    info "Enabling Debian repos for dependency resolution in ${ETC_DIR}/repos.conf"
-    cat >> "${ETC_DIR}/repos.conf" <<EOF
-
-# Added by install-mpkg.sh for Debian dependency resolution
-main|debian-main|http://deb.debian.org/debian|stable|main|${DEBIAN_ARCHES}
-main|debian-updates|http://deb.debian.org/debian|stable-updates|main|${DEBIAN_ARCHES}
-main|debian-security|http://security.debian.org/debian-security|stable-security|main|${DEBIAN_ARCHES}
-EOF
-    chmod 0644 "${ETC_DIR}/repos.conf"
-else
-    info "Keeping existing ${ETC_DIR}/repos.conf"
+elif (( ENABLE_DEBIAN == 1 )); then
+    # Migrate older default Debian stable entries to Debian unstable
+    if grep -Eq '^main\|debian-(main|updates|security)\|.*\|(stable|stable-updates|stable-security)\|' "${ETC_DIR}/repos.conf"; then
+        info "Migrating old default Debian stable repos -> Debian unstable (sid)"
+        tmp_conf="$(mktemp)"
+        grep -Ev '^main\|debian-(main|updates|security)\|.*\|(stable|stable-updates|stable-security)\|' "${ETC_DIR}/repos.conf" > "$tmp_conf" || true
+        if ! grep -Eq '^main\|debian-unstable\|' "$tmp_conf"; then
+            printf 'main|debian-unstable|http://deb.debian.org/debian|unstable|main|%s\n' "$DEBIAN_ARCHES" >> "$tmp_conf"
+        fi
+        mv -f "$tmp_conf" "${ETC_DIR}/repos.conf"
+        chmod 0644 "${ETC_DIR}/repos.conf"
+        rm -f "${DB_DIR}/lists"/main_debian-main_* "${DB_DIR}/lists"/main_debian-updates_* "${DB_DIR}/lists"/main_debian-security_*
+    elif ! grep -Eq '^[[:space:]]*main\|' "${ETC_DIR}/repos.conf"; then
+        info "Enabling Debian unstable (sid) repo in ${ETC_DIR}/repos.conf"
+        printf '\nmain|debian-unstable|http://deb.debian.org/debian|unstable|main|%s\n' "$DEBIAN_ARCHES" >> "${ETC_DIR}/repos.conf"
+        chmod 0644 "${ETC_DIR}/repos.conf"
+    else
+        info "Keeping existing ${ETC_DIR}/repos.conf"
+    fi
 fi
 
 # --- Initialize Local User Repo -----------------------------------------------
@@ -1741,7 +1907,7 @@ chmod 0644 "$COMPLETION_PATH"
 # --- Install System Man Page --------------------------------------------------
 info "Installing man page -> ${MAN_PATH}"
 gzip -c > "$MAN_PATH" <<'__MAN_EOF__'
-.TH MPKG 1 "2026" "mpkg 1.2.0" "System Commands"
+.TH MPKG 1 "2027" "mpkg 1.3.0" "System Commands"
 .SH NAME
 mpkg \- standalone pure\-Bash package management system
 .SH SYNOPSIS
@@ -1750,15 +1916,15 @@ mpkg \- standalone pure\-Bash package management system
 .SH DESCRIPTION
 .B mpkg
 is a standalone package manager written in pure Bash with no dependency on
-apt, dpkg, rpm, pacman, or any other package manager. It supports APT\-compatible
-Debian repositories (automatically pulling missing dependencies from Debian when
-needed), converts every downloaded or local \fB.deb\fR archive into \fB.mck\fR
-before running it, parallel downloads, multilib by default, simple Bash source
-build recipes, custom install roots, and PackageKit spawned backend integration.
+apt, dpkg, rpm, pacman, or any other package manager. It defaults to Debian
+\fBunstable\fR (\fBsid\fR) for APT\-compatible dependency resolution, converts
+every downloaded or local \fB.deb\fR archive into \fB.mck\fR before running it,
+supports parallel downloads, multilib by default, simple Bash source build
+recipes, custom install roots, and PackageKit spawned backend integration.
 .SH OPTIONS
 .TP
 .B \-b \fIpkg|file.deb|file.mck\fR...
-Binary install with parallel downloads, automatic Debian dependency pulling, and \fB.deb\fR to \fB.mck\fR conversion.
+Binary install with parallel downloads, automatic Debian unstable dependency pulling, and \fB.deb\fR to \fB.mck\fR conversion.
 .TP
 .B \-s \fIpkg|script.mckbuild|tarball|dir\fR...
 Source compile using a simple no\-dependency Bash build script.
@@ -1770,10 +1936,13 @@ Remove package while preserving config files.
 Purge package including config files and metadata.
 .TP
 .B \-u [\fImain|user\fR]
-Update repository indexes in parallel.
+Update repository indexes in parallel (tries Packages.xz, Packages.gz, Packages).
 .TP
 .B \-U [\fIpkg\fR...]
 Upgrade specified package(s) or all outdated installed packages.
+.TP
+.B \-\-repo\-add \fI<main|user> <name> <url> [suite] [component(s)] [arches]\fR
+Add a repository (supports base URLs, full /dists/... URLs, and APT "deb ..." lines).
 .TP
 .B \-\-install\-dir=\fI/dir\fR
 Install into a custom root directory (default: /).
@@ -1792,7 +1961,7 @@ Convert a \fB.deb\fR archive into \fB.mck\fR (defaults to the same directory as 
 .SH FILES
 .TP
 .I /etc/mpkg/repos.conf
-System\-wide repository configuration (Debian main repos and user repos).
+System\-wide repository configuration (Debian unstable and user repos).
 .TP
 .I /var/lib/mpkg
 Installed package database and cached repository lists.
@@ -1821,13 +1990,13 @@ if [[ -e /usr/local/bin/mpkg ]]; then
 fi
 
 # --- Summary ------------------------------------------------------------------
-info "System-wide installation complete! (mpkg v1.2.0)"
+info "System-wide installation complete! (mpkg v1.3.0)"
 echo ""
 echo "  Binary:          ${BIN_PATH}"
 echo "  Config:          ${ETC_DIR}/repos.conf"
 echo "  Database:        ${DB_DIR}"
 echo "  Cache (.mck):    ${CACHE_DIR}"
-(( ENABLE_DEBIAN == 1 ))    && echo "  Debian arches:   ${DEBIAN_ARCHES} (stable, updates, security)"
+(( ENABLE_DEBIAN == 1 ))    && echo "  Debian default:  unstable (sid) [${DEBIAN_ARCHES}]"
 (( CREATE_USER_REPO == 1 )) && echo "  User repo:       ${USER_REPO_DIR}"
 echo "  Bash completion: ${COMPLETION_PATH}"
 echo "  Man page:        ${MAN_PATH}  (try: man mpkg)"
@@ -1835,9 +2004,13 @@ echo "  Example recipe:  ${EXAMPLE_DIR}/hello.mckbuild"
 echo "  PackageKit:      ${PK_HELPER_PATH}"
 echo ""
 echo "Quick test:"
-echo "  sudo mpkg -u                        # fetch Debian + user repo indexes"
+echo "  mpkg --repo-list"
+echo "  sudo mpkg -u                        # fetches Debian unstable + user repo indexes"
 echo "  sudo mpkg -b htop                   # downloads .deb, converts to .mck, then installs"
-echo "  ls -la /var/cache/mpkg/*.mck        # confirm only .mck files are cached"
+echo ""
+echo "Adding extra main repos (all formats work):"
+echo "  sudo mpkg --repo-add main sid-contrib http://deb.debian.org/debian unstable \"contrib non-free\""
+echo "  sudo mpkg --repo-add main custom http://deb.debian.org/debian/dists/unstable/main"
 echo ""
 echo "To uninstall:"
 echo "  sudo $0 --uninstall"
