@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# install-mpkg.sh - System-Wide LFS-Friendly Installer
-# - Bootstraps its OWN curl & wget into /usr/lib/mpkg/bin/ WITHOUT requiring
-#   host curl, wget, or python3 (uses pure-Bash /dev/tcp + openssl s_client).
+# install-mpkg.sh - System-Wide LFS-Friendly Installer for mpkg v1.5.0
+# - ZERO dependency on awk, python3, host curl, host wget, or any package manager.
+# - Bootstraps its OWN curl & wget into /usr/lib/mpkg/bin/ (pure-Bash /dev/tcp
+#   for HTTP + openssl s_client for HTTPS).
 # - /usr/bin/mpkg exclusively uses /usr/lib/mpkg/bin/{curl,wget}.
 # - Defaults to Debian unstable (sid) for dependency resolution.
 # - Converts every downloaded/local .deb to .mck before installing/running it.
-# - Zero dependency on apt, dpkg, rpm, pacman, or any other package manager.
 # ==============================================================================
 set -Eeuo pipefail
 umask 022
@@ -89,10 +89,10 @@ if (( UNINSTALL == 1 )); then
     exit 0
 fi
 
-# --- Check Base Utilities (NO curl, wget, python3, or package managers) -------
-info "Checking LFS base utilities..."
+# --- Check Base Utilities (NO awk, curl, wget, python3, or package managers) --
+info "Checking LFS base utilities (no awk/curl/wget/python3 required)..."
 missing=()
-for cmd in bash ar tar awk sed grep find sort sha256sum gzip head tr cat; do
+for cmd in bash ar tar sed grep find sort sha256sum gzip head tr cat; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
 done
 if (( ${#missing[@]} > 0 )); then
@@ -129,9 +129,7 @@ detect_static_curl_arch() {
     esac
 }
 
-# --- Pure-Bash Bootstrap Downloader (NO host curl / wget / python3) -----------
-# Uses private /usr/lib/mpkg/bin/curl if already present, otherwise falls back
-# to pure-Bash /dev/tcp (HTTP) and openssl s_client -quiet -ign_eof (HTTPS).
+# --- Pure-Bash Bootstrap Downloader (NO awk / host curl / wget / python3) -----
 bootstrap_http_get() {
     local url="$1" dest="$2" depth="${3:-0}"
     (( depth < 8 )) || { warn "Too many redirects while fetching: $url"; return 1; }
@@ -156,7 +154,7 @@ bootstrap_http_get() {
 
     local tmp_resp
     tmp_resp="$(mktemp /tmp/mpkg.boot.XXXXXX)"
-    local req="GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: mpkg-bootstrap/1.4\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    local req="GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: mpkg-bootstrap/1.5\r\nAccept: */*\r\nConnection: close\r\n\r\n"
 
     if [[ "$proto" == "http" ]]; then
         if ! { exec 3<>"/dev/tcp/${host}/${port}"; } 2>/dev/null; then
@@ -186,7 +184,7 @@ bootstrap_http_get() {
         return 1
     fi
 
-    local status_line code location="" chunked=0 line key val
+    local status_line code="" location="" chunked=0 line key val
     LC_ALL=C exec 3<"$tmp_resp"
     if ! LC_ALL=C IFS= read -r -u 3 status_line; then
         exec 3<&-
@@ -194,17 +192,18 @@ bootstrap_http_get() {
         return 1
     fi
     status_line="${status_line%$'\r'}"
-    code="$(printf '%s' "$status_line" | awk '{print $2}')"
+    read -r _ code _ <<< "$status_line"
 
     while LC_ALL=C IFS= read -r -u 3 line; do
         line="${line%$'\r'}"
         [[ -z "$line" ]] && break
-        key="$(printf '%s' "${line%%:*}" | tr '[:upper:]' '[:lower:]')"
+        key="${line%%:*}"
+        key="${key,,}"
         val="${line#*:}"
         val="${val#"${val%%[![:space:]]*}"}"
         case "$key" in
             location)          location="$val" ;;
-            transfer-encoding) [[ "$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')" == *chunked* ]] && chunked=1 ;;
+            transfer-encoding) [[ "${val,,}" == *chunked* ]] && chunked=1 ;;
         esac
     done
 
@@ -253,7 +252,6 @@ bootstrap_http_get() {
     esac
 }
 
-# Resolves a Location redirect header (used to discover latest static-curl tag)
 bootstrap_redirect_url() {
     local url="$1"
     local proto rest hostport path host port
@@ -266,7 +264,7 @@ bootstrap_redirect_url() {
     [[ "$proto" == "http" ]] && port="80"
     [[ "$hostport" == *:* ]] && port="${hostport#*:}"
 
-    local req="HEAD ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: mpkg-bootstrap/1.4\r\nConnection: close\r\n\r\n"
+    local req="HEAD ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: mpkg-bootstrap/1.5\r\nConnection: close\r\n\r\n"
     local hdrs=""
     if [[ "$proto" == "https" ]] && command -v openssl >/dev/null 2>&1; then
         hdrs="$(printf '%b' "$req" | openssl s_client -quiet -ign_eof -connect "${host}:${port}" -servername "$host" 2>/dev/null || true)"
@@ -277,7 +275,19 @@ bootstrap_redirect_url() {
             exec 3<&- 3>&-
         fi
     fi
-    printf '%s\n' "$hdrs" | awk 'BEGIN{IGNORECASE=1} /^location:/{sub(/^[^:]+:[[:space:]]*/,""); sub(/\r$/,""); print; exit}'
+
+    local hline hkey hval
+    while IFS= read -r hline || [[ -n "$hline" ]]; do
+        hline="${hline%$'\r'}"
+        [[ "$hline" == *:* ]] || continue
+        hkey="${hline%%:*}"
+        if [[ "${hkey,,}" == "location" ]]; then
+            hval="${hline#*:}"
+            hval="${hval#"${hval%%[![:space:]]*}"}"
+            printf '%s\n' "$hval"
+            break
+        fi
+    done <<< "$hdrs"
 }
 
 bootstrap_download() {
@@ -350,7 +360,6 @@ install_private_curl() {
             fi
         fi
 
-        # Fallback: build official curl from source (works on pure LFS with gcc + make!)
         if [[ ! -s "$archive" ]]; then
             if command -v gcc >/dev/null 2>&1 && command -v make >/dev/null 2>&1; then
                 info "Static curl download unavailable — downloading official curl source to build privately..."
@@ -367,7 +376,6 @@ install_private_curl() {
     mkdir -p "$work/extract"
     tar -xf "$archive" -C "$work/extract"
 
-    # Prebuilt static archive contains a single `curl` binary
     if [[ -f "$work/extract/curl" && ! -f "$work/extract/configure" ]]; then
         install -m 0755 -o root -g root "$work/extract/curl" "$MPKG_CURL"
     else
@@ -437,7 +445,6 @@ install_private_wget() {
     mkdir -p "$work/extract"
     tar -xf "$archive" -C "$work/extract"
 
-    # Handle prebuilt wget binary if someone supplied one via --wget-tar
     if [[ -f "$work/extract/wget" && ! -f "$work/extract/configure" ]]; then
         install -m 0755 -o root -g root "$work/extract/wget" "$MPKG_WGET"
         info "Private wget ready: $("$MPKG_WGET" --version | head -n1)"
@@ -486,20 +493,20 @@ install_private_wget() {
 install_private_curl
 install_private_wget
 
-# --- Install mpkg Binary ------------------------------------------------------
+# --- Install mpkg Binary (ZERO awk) -------------------------------------------
 info "Installing mpkg -> ${BIN_PATH}"
 cat > "$BIN_PATH" <<'__MPKG_SCRIPT__'
 #!/usr/bin/env bash
 # ==============================================================================
-# mpkg - Standalone Pure-Bash Package Management System
+# mpkg - Standalone Pure-Bash Package Management System (NO awk required!)
 # Uses ONLY its own private curl/wget in /usr/lib/mpkg/bin/ (not host tools).
-# Zero dependency on apt, dpkg, pacman, rpm, python3, or host curl/wget.
+# Zero dependency on apt, dpkg, pacman, rpm, awk, python3, or host curl/wget.
 # Defaults to Debian unstable (sid) for dependency resolution.
 # Converts every downloaded or local .deb file to .mck before running it.
 # ==============================================================================
 set -Eeuo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 SEP=$'\x1f'
 
 # Private isolated downloaders installed by install-mpkg.sh
@@ -544,6 +551,12 @@ trim() {
     s="${s#"${s%%[![:space:]]*}"}"
     s="${s%"${s##*[![:space:]]}"}"
     printf '%s' "$s"
+}
+
+sha256_of() {
+    local out
+    out="$(sha256sum "$1")"
+    printf '%s\n' "${out%% *}"
 }
 
 # --- Logging ------------------------------------------------------------------
@@ -611,7 +624,7 @@ EOF
 check_tools() {
     local missing=()
     local t
-    for t in ar tar awk sed grep find sort sha256sum gzip; do
+    for t in ar tar sed grep find sort sha256sum gzip; do
         command -v "$t" >/dev/null 2>&1 || missing+=("$t")
     done
     # Strictly require mpkg's OWN curl/wget (never host system's)
@@ -649,7 +662,7 @@ get_active_arches() {
     fi
 }
 
-# --- Version Comparison (no dpkg) ---------------------------------------------
+# --- Version Comparison (no dpkg, no awk) -------------------------------------
 ver_gt() {
     local v1="$1" v2="$2"
     [[ "$v1" == "$v2" ]] && return 1
@@ -716,34 +729,36 @@ unpack_pkg_archive() {
     [[ -f "$outdir/control/control" ]] || die "Missing control file inside $pkgfile"
 }
 
+# Pure-Bash RFC822/Deb822 field reader (handles folded multi-line continuations)
 control_get() {
     local file="$1" field="$2"
-    awk -v f="$field" '
-        BEGIN { IGNORECASE=1; found=0; out="" }
-        found {
-            if ($0 ~ /^[[:space:]]+/) {
-                line = $0
-                sub(/^[[:space:]]+/, "", line)
-                sub(/\r$/, "", line)
-                sub(/[[:space:]]+$/, "", line)
-                out = out " " line
-                next
-            }
-            print out
-            exit
-        }
-        tolower($0) ~ "^" tolower(f) ":[[:space:]]*" {
-            line = $0
-            sub(/^[^:]+:[[:space:]]*/, "", line)
-            sub(/\r$/, "", line)
-            sub(/[[:space:]]+$/, "", line)
-            out = line
-            found = 1
-        }
-        END {
-            if (found) print out
-        }
-    ' "$file"
+    local target_lc="${field,,}"
+    local found=0 out="" line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        if (( found == 1 )); then
+            if [[ "$line" == " "* || "$line" == $'\t'* ]]; then
+                line="${line#"${line%%[![:space:]]*}"}"
+                line="${line%"${line##*[![:space:]]}"}"
+                out="${out} ${line}"
+                continue
+            else
+                break
+            fi
+        fi
+        if [[ "$line" == *:* ]]; then
+            key="${line%%:*}"
+            if [[ "${key,,}" == "$target_lc" ]]; then
+                val="${line#*:}"
+                val="${val#"${val%%[![:space:]]*}"}"
+                val="${val%"${val##*[![:space:]]}"}"
+                out="$val"
+                found=1
+            fi
+        fi
+    done < "$file"
+    (( found == 1 )) && printf '%s\n' "$out"
+    return 0
 }
 
 resolve_abs_path() {
@@ -808,6 +823,9 @@ convert_deb_quiet() {
     printf '2.0\n' > "$work/debian-binary"
     printf 'format=mck-1\nconverted-from=%s\n' "$orig_name" > "$work/mpkg-meta"
     grep -qi '^X-Mpkg-Format:' "$work/control/control" || \
+        printf 'X-Mpkg-Format: mck-1\n' >> "$work/ctrl_tmp" 2>/dev/null || true
+    rm -f "$work/ctrl_tmp"
+    grep -qi '^X-Mpkg-Format:' "$work/control/control" || \
         printf 'X-Mpkg-Format: mck-1\n' >> "$work/control/control"
 
     if ! tar -czf "$work/control.tar.gz" -C "$work/control" .; then
@@ -845,7 +863,7 @@ download_one() {
 
     if [[ -n "$expected_sha" ]]; then
         local actual_sha
-        actual_sha="$(sha256sum "$tmp" | awk '{print $1}')"
+        actual_sha="$(sha256_of "$tmp")"
         if [[ "$actual_sha" != "$expected_sha" ]]; then
             warn "SHA256 mismatch for $(basename "$dest"): expected $expected_sha, got $actual_sha"
             rm -f "$tmp"
@@ -923,7 +941,6 @@ parallel_download() {
     return "$failed"
 }
 
-# Tries Packages.xz -> Packages.gz -> Packages using ONLY private curl/wget
 download_index_one() {
     local base_idx="$1" dest_raw="$2" label="$3"
     base_idx="${base_idx%/}"
@@ -1066,7 +1083,7 @@ cmd_info() {
         "$pkg" "$ver" "$arch" "$rname" "$rtype" "$deps" "$filename" "$sha" "$desc"
 }
 
-# --- Repository Management (main/Debian & user, APT-compatible) ---------------
+# --- Repository Management (Pure Bash, NO awk) --------------------------------
 is_known_arch() {
     case "$1" in
         amd64|i386|arm64|armhf|armel|riscv64|ppc64el|s390x|mips*|all) return 0 ;;
@@ -1074,12 +1091,29 @@ is_known_arch() {
     esac
 }
 
+repo_conf_filter_out() {
+    local drop_name="$1" out_file="$2"
+    : > "$out_file"
+    [[ -f "$REPO_CONF" ]] || return 0
+    local line_raw rt rn _rest
+    while IFS= read -r line_raw || [[ -n "$line_raw" ]]; do
+        IFS='|' read -r rt rn _rest <<< "$line_raw"
+        if [[ "$(trim "${rn:-}")" != "$drop_name" ]]; then
+            printf '%s\n' "$line_raw" >> "$out_file"
+        fi
+    done < "$REPO_CONF"
+}
+
 cmd_repo_list() {
     [[ -f "$REPO_CONF" ]] || return 0
-    awk -F'|' '
-        /^[[:space:]]*#/ || NF < 3 { next }
-        { printf "%-6s %-18s %s (suite=%s comp=%s arches=%s)\n", $1, $2, $3, $4, $5, $6 }
-    ' "$REPO_CONF"
+    local rt rn ru rs rc ra
+    while IFS='|' read -r rt rn ru rs rc ra || [[ -n "${rt:-}" ]]; do
+        rt="$(trim "${rt:-}")"
+        [[ -z "$rt" || "$rt" == \#* ]] && continue
+        [[ -z "${rn:-}" || -z "${ru:-}" ]] && continue
+        printf '%-6s %-18s %s (suite=%s comp=%s arches=%s)\n' \
+            "$rt" "$rn" "$ru" "${rs:-/}" "${rc:-main}" "${ra:-}"
+    done < "$REPO_CONF"
 }
 
 cmd_repo_add() {
@@ -1102,9 +1136,8 @@ cmd_repo_add() {
         suite="${1:-}"
         shift || true
         if (( $# > 0 )); then
-            local extra_comps=() extra_arches=() tok
+            local extra_comps=() extra_arches=() tok sub
             for tok in "$@"; do
-                local sub
                 for sub in $tok; do
                     if (( ${#extra_comps[@]} > 0 )) && is_known_arch "$sub"; then
                         extra_arches+=("$sub")
@@ -1164,7 +1197,7 @@ cmd_repo_add() {
 
     local tmp
     tmp="$(mktmpdir)/repos.conf"
-    awk -F'|' -v n="$name" '$2 != n { print }' "$REPO_CONF" > "$tmp"
+    repo_conf_filter_out "$name" "$tmp"
     printf '%s|%s|%s|%s|%s|%s\n' "$rtype" "$name" "$url" "$suite" "$comp" "$arches" >> "$tmp"
     mv -f "$tmp" "$REPO_CONF"
     chmod 0644 "$REPO_CONF"
@@ -1177,7 +1210,7 @@ cmd_repo_rm() {
     name="$(safe_filename "$(trim "$name")")"
     local tmp
     tmp="$(mktmpdir)/repos.conf"
-    awk -F'|' -v n="$name" '$2 != n { print }' "$REPO_CONF" > "$tmp"
+    repo_conf_filter_out "$name" "$tmp"
     mv -f "$tmp" "$REPO_CONF"
     chmod 0644 "$REPO_CONF"
     rm -f "${LISTS_DIR}"/*_"${name}"_*
@@ -1195,7 +1228,7 @@ cmd_repo_index() {
         work="$(mktmpdir)"
         unpack_pkg_archive "$f" "$work"
         size="$(wc -c < "$f" | tr -d ' ')"
-        sha="$(sha256sum "$f" | awk '{print $1}')"
+        sha="$(sha256_of "$f")"
         rel="${f#$dir/}"
         cat "$work/control/control" >> "$index"
         printf 'Filename: %s\nSize: %s\nSHA256: %s\n\n' "$rel" "$size" "$sha" >> "$index"
@@ -1356,6 +1389,105 @@ ensure_debian_lists_loaded() {
     fi
 }
 
+# --- Pure-Bash + grep/sed Stanza Helpers (NO awk, fast on 60MB Debian lists) --
+extract_stanza_at_line() {
+    local file="$1" ln="$2"
+    local start=$(( ln > 100 ? ln - 100 : 1 ))
+    local end=$(( ln + 80 ))
+    local target_off=$(( ln - start + 1 ))
+    local cur_off=0 in_hit=0 buf="" line
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        cur_off=$(( cur_off + 1 ))
+        line="${line%$'\r'}"
+        if [[ -z "$line" ]]; then
+            if (( in_hit == 1 )); then
+                break
+            fi
+            buf=""
+            continue
+        fi
+        buf+="${line}"$'\n'
+        (( cur_off == target_off )) && in_hit=1
+    done < <(sed -n "${start},${end}p" "$file")
+
+    if (( in_hit == 1 )) && [[ -n "$buf" ]]; then
+        printf '%s' "$buf"
+        return 0
+    fi
+    return 1
+}
+
+# Parses a single Debian Packages stanza into globals:
+# _ST_PKG _ST_VER _ST_ARCH _ST_FILE _ST_SHA _ST_DEPS _ST_PROV _ST_DESC
+parse_stanza() {
+    local stanza="$1"
+    _ST_PKG="" _ST_VER="" _ST_ARCH="" _ST_FILE="" _ST_SHA="" _ST_DEPS="" _ST_PROV="" _ST_DESC=""
+    local cur="" line k v cont
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" ]] && continue
+        if [[ "$line" == " "* || "$line" == $'\t'* ]]; then
+            cont="${line#"${line%%[![:space:]]*}"}"
+            if [[ "$cur" == "deps" ]]; then
+                _ST_DEPS+=" ${cont}"
+            elif [[ "$cur" == "prov" ]]; then
+                _ST_PROV+=" ${cont}"
+            fi
+            continue
+        fi
+        [[ "$line" == *:* ]] || { cur=""; continue; }
+        k="${line%%:*}"
+        v="${line#*:}"
+        v="$(trim "$v")"
+        case "${k,,}" in
+            package)      _ST_PKG="$v";  cur="pkg" ;;
+            version)      _ST_VER="$v";  cur="ver" ;;
+            architecture) _ST_ARCH="$v"; cur="arch" ;;
+            filename)     _ST_FILE="$v"; cur="file" ;;
+            sha256)       _ST_SHA="$v";  cur="sha" ;;
+            pre-depends|depends)
+                _ST_DEPS="${_ST_DEPS:+${_ST_DEPS}, }${v}"
+                cur="deps"
+                ;;
+            provides)
+                _ST_PROV="${_ST_PROV:+${_ST_PROV}, }${v}"
+                cur="prov"
+                ;;
+            description)  _ST_DESC="$v"; cur="desc" ;;
+            *)            cur="" ;;
+        esac
+    done <<< "$stanza"
+}
+
+arch_matches() {
+    local arch="$1" want_list="$2"
+    [[ -z "$arch" ]] && return 0
+    local a
+    for a in $want_list; do
+        [[ "$arch" == "$a" ]] && return 0
+    done
+    return 1
+}
+
+provides_matches() {
+    local prov_str="$1" target="$2"
+    [[ -z "$prov_str" ]] && return 1
+    local old_ifs="$IFS" item
+    IFS=','
+    for item in $prov_str; do
+        IFS="$old_ifs"
+        item="$(printf '%s' "$item" | sed -E 's/[[:space:]]*\([^)]*\)//g; s/:.*//')"
+        item="$(trim "$item")"
+        if [[ "$item" == "$target" ]]; then
+            return 0
+        fi
+        IFS=','
+    done
+    IFS="$old_ifs"
+    return 1
+}
+
 lookup_pkg_in_repos() {
     local target="$1"
     local req_arch="${2:-}"
@@ -1373,7 +1505,7 @@ lookup_pkg_in_repos() {
     local search_types=("main" "user")
     [[ -n "$preferred_type" ]] && search_types=("$preferred_type")
 
-    local match_mode stype ordered_files list_file fname rname base_url found
+    local match_mode stype ordered_files list_file fname rname base_url ln rest stanza
     for match_mode in "exact" "provides"; do
         for stype in "${search_types[@]}"; do
             ordered_files=()
@@ -1393,61 +1525,37 @@ lookup_pkg_in_repos() {
                 rname="${rname%_*}"
                 base_url="$(cat "${list_file}.url" 2>/dev/null || true)"
 
-                found="$(awk -v target="$target" -v arches="$active_arches" -v mode="$match_mode" -v sep="$SEP" '
-                    BEGIN {
-                        n = split(arches, aa, " ")
-                        for (i = 1; i <= n; i++) want[aa[i]] = 1
-                        RS = "\n\n+"
-                        FS = "\n"
-                    }
-                    {
-                        pkg = ver = arch = file = sha = deps = prov = desc = ""
-                        cur = ""
-                        for (i = 1; i <= NF; i++) {
-                            line = $i
-                            sub(/\r$/, "", line)
-                            if (line ~ /^[[:space:]]+/) {
-                                cont = line; sub(/^[[:space:]]+/, "", cont)
-                                if (cur == "deps") deps = deps " " cont
-                                else if (cur == "prov") prov = prov " " cont
-                                continue
-                            }
-                            if (line ~ /^Package:[[:space:]]*/)           { pkg  = line; sub(/^Package:[[:space:]]*/, "", pkg);  cur = "pkg" }
-                            else if (line ~ /^Version:[[:space:]]*/)      { ver  = line; sub(/^Version:[[:space:]]*/, "", ver);  cur = "ver" }
-                            else if (line ~ /^Architecture:[[:space:]]*/) { arch = line; sub(/^Architecture:[[:space:]]*/, "", arch); cur = "arch" }
-                            else if (line ~ /^Filename:[[:space:]]*/)     { file = line; sub(/^Filename:[[:space:]]*/, "", file); cur = "file" }
-                            else if (line ~ /^SHA256:[[:space:]]*/)       { sha  = line; sub(/^SHA256:[[:space:]]*/, "", sha);  cur = "sha" }
-                            else if (line ~ /^Pre-Depends:[[:space:]]*/)  { d = line; sub(/^Pre-Depends:[[:space:]]*/, "", d); deps = (deps == "" ? d : deps ", " d); cur = "deps" }
-                            else if (line ~ /^Depends:[[:space:]]*/)      { d = line; sub(/^Depends:[[:space:]]*/, "", d);     deps = (deps == "" ? d : deps ", " d); cur = "deps" }
-                            else if (line ~ /^Provides:[[:space:]]*/)     { p = line; sub(/^Provides:[[:space:]]*/, "", p);    prov = (prov == "" ? p : prov ", " p); cur = "prov" }
-                            else if (line ~ /^Description:[[:space:]]*/)  { desc = line; sub(/^Description:[[:space:]]*/, "", desc); cur = "desc" }
-                            else { cur = "" }
-                        }
-                        if (!(arch in want || arch == "")) next
-
-                        if (mode == "exact" && pkg == target) {
-                            printf "%s%s%s%s%s%s%s%s%s%s%s%s%s\n", pkg, sep, ver, sep, arch, sep, file, sep, sha, sep, deps, sep, desc
-                            exit
-                        }
-                        if (mode == "provides" && prov != "") {
-                            m = split(prov, pp, ",")
-                            for (j = 1; j <= m; j++) {
-                                item = pp[j]
-                                gsub(/[[:space:]]*\([^)]*\)/, "", item)
-                                sub(/:.*/, "", item)
-                                gsub(/^[[:space:]]+|[[:space:]]+$/, "", item)
-                                if (item == target) {
-                                    printf "%s%s%s%s%s%s%s%s%s%s%s%s%s\n", pkg, sep, ver, sep, arch, sep, file, sep, sha, sep, deps, sep, desc
-                                    exit
-                                }
-                            }
-                        }
-                    }
-                ' "$list_file")"
-
-                if [[ -n "$found" ]]; then
-                    printf '%s%s%s%s%s%s%s\n' "$stype" "$SEP" "$rname" "$SEP" "$base_url" "$SEP" "$found"
-                    return 0
+                if [[ "$match_mode" == "exact" ]]; then
+                    while IFS=: read -r ln rest; do
+                        [[ "$ln" =~ ^[0-9]+$ ]] || continue
+                        stanza="$(extract_stanza_at_line "$list_file" "$ln")" || continue
+                        parse_stanza "$stanza"
+                        [[ "$_ST_PKG" == "$target" ]] || continue
+                        arch_matches "$_ST_ARCH" "$active_arches" || continue
+                        printf '%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n' \
+                            "$stype" "$SEP" "$rname" "$SEP" "$base_url" "$SEP" \
+                            "$_ST_PKG" "$SEP" "$_ST_VER" "$SEP" "$_ST_ARCH" "$SEP" \
+                            "$_ST_FILE" "$SEP" "$_ST_SHA" "$SEP" "$_ST_DEPS" "$SEP" "$_ST_DESC"
+                        return 0
+                    done < <(grep -nF "Package: ${target}" "$list_file" 2>/dev/null || true)
+                else
+                    while IFS=: read -r ln rest; do
+                        [[ "$ln" =~ ^[0-9]+$ ]] || continue
+                        case "$rest" in
+                            Provides:*|provides:*|" "*|$'\t'*) ;;
+                            *) continue ;;
+                        esac
+                        stanza="$(extract_stanza_at_line "$list_file" "$ln")" || continue
+                        parse_stanza "$stanza"
+                        arch_matches "$_ST_ARCH" "$active_arches" || continue
+                        if provides_matches "$_ST_PROV" "$target"; then
+                            printf '%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n' \
+                                "$stype" "$SEP" "$rname" "$SEP" "$base_url" "$SEP" \
+                                "$_ST_PKG" "$SEP" "$_ST_VER" "$SEP" "$_ST_ARCH" "$SEP" \
+                                "$_ST_FILE" "$SEP" "$_ST_SHA" "$SEP" "$_ST_DEPS" "$SEP" "$_ST_DESC"
+                            return 0
+                        fi
+                    done < <(grep -nF "$target" "$list_file" 2>/dev/null || true)
                 fi
             done
         done
@@ -1458,28 +1566,30 @@ lookup_pkg_in_repos() {
 cmd_search() {
     local query="${1:-}"
     [[ -n "$query" ]] || die "Usage: --search <term>"
-    local list_file fname stype rname
+    local q_lc="${query,,}"
+    local list_file fname stype rname ln match_line stanza
     for list_file in "${LISTS_DIR}"/*.Packages; do
         [[ -f "$list_file" ]] || continue
         fname="$(basename "$list_file" .Packages)"
         stype="${fname%%_*}"
         rname="${fname#${stype}_}"
         rname="${rname%_*}"
-        awk -v q="$query" -v st="$stype" -v rn="$rname" '
-            BEGIN { RS = "\n\n+"; FS = "\n"; q = tolower(q) }
-            {
-                pkg = ver = arch = desc = ""
-                for (i = 1; i <= NF; i++) {
-                    if ($i ~ /^Package:[[:space:]]*/)          { pkg = $i;  sub(/^Package:[[:space:]]*/, "", pkg) }
-                    else if ($i ~ /^Version:[[:space:]]*/)     { ver = $i;  sub(/^Version:[[:space:]]*/, "", ver) }
-                    else if ($i ~ /^Architecture:[[:space:]]*/){ arch = $i; sub(/^Architecture:[[:space:]]*/, "", arch) }
-                    else if ($i ~ /^Description:[[:space:]]*/) { desc = $i; sub(/^Description:[[:space:]]*/, "", desc) }
-                }
-                if (pkg != "" && (index(tolower(pkg), q) > 0 || index(tolower(desc), q) > 0)) {
-                    printf "[%s/%s] %s %s (%s) - %s\n", st, rn, pkg, ver, arch, desc
-                }
-            }
-        ' "$list_file"
+        declare -A _seen=()
+        while IFS=: read -r ln match_line; do
+            [[ "$ln" =~ ^[0-9]+$ ]] || continue
+            case "$match_line" in
+                Package:*|package:*|Description:*|description:*) ;;
+                *) continue ;;
+            esac
+            stanza="$(extract_stanza_at_line "$list_file" "$ln")" || continue
+            parse_stanza "$stanza"
+            if [[ -n "$_ST_PKG" && -z "${_seen[$_ST_PKG]:-}" ]]; then
+                if [[ "${_ST_PKG,,}" == *"$q_lc"* || "${_ST_DESC,,}" == *"$q_lc"* ]]; then
+                    _seen["$_ST_PKG"]=1
+                    printf '[%s/%s] %s %s (%s) - %s\n' "$stype" "$rname" "$_ST_PKG" "$_ST_VER" "$_ST_ARCH" "$_ST_DESC"
+                fi
+            fi
+        done < <(grep -inFm 500 "$query" "$list_file" 2>/dev/null || true)
     done
 }
 
@@ -1677,13 +1787,13 @@ install_archive_file() {
         [[ -f "$work/control/$s" ]] && cp -f "$work/control/$s" "$pkg_db/$s"
     done
 
-    awk '
-        {
-            sub(/^\.\//, "")
-            if ($0 == "" || $0 == ".") next
-            print "/" $0
-        }
-    ' "$raw_list" > "$pkg_db/files"
+    : > "$pkg_db/files"
+    local fentry
+    while IFS= read -r fentry || [[ -n "$fentry" ]]; do
+        fentry="${fentry#./}"
+        [[ -z "$fentry" || "$fentry" == "." ]] && continue
+        printf '/%s\n' "$fentry" >> "$pkg_db/files"
+    done < "$raw_list"
 
     printf '%s\n' "$pkgfile" > "$pkg_db/source_archive"
     date -u '+%Y-%m-%dT%H:%M:%SZ' > "$pkg_db/installed_at"
@@ -2059,7 +2169,7 @@ cmd_pk_spawn() {
 usage() {
     cat <<EOF
 mpkg v${VERSION} - Standalone pure-Bash package manager
-(Uses private ${MPKG_BIN_DIR}/{curl,wget})
+(Zero awk/python3; uses private ${MPKG_BIN_DIR}/{curl,wget})
 
 Usage:
   mpkg -b <pkg|file.deb|file.mck>...   Binary install (converts .deb -> .mck, pulls Debian unstable deps)
@@ -2274,7 +2384,7 @@ chmod 0644 "$COMPLETION_PATH"
 # --- Install System Man Page --------------------------------------------------
 info "Installing man page -> ${MAN_PATH}"
 gzip -c > "$MAN_PATH" <<'__MAN_EOF__'
-.TH MPKG 1 "2027" "mpkg 1.4.0" "System Commands"
+.TH MPKG 1 "2027" "mpkg 1.5.0" "System Commands"
 .SH NAME
 mpkg \- standalone pure\-Bash package management system
 .SH SYNOPSIS
@@ -2283,12 +2393,13 @@ mpkg \- standalone pure\-Bash package management system
 .SH DESCRIPTION
 .B mpkg
 is a standalone package manager written in pure Bash with no dependency on
-apt, dpkg, rpm, pacman, python3, or host curl/wget. It bundles its own private
-\fBcurl\fR and \fBwget\fR inside \fI/usr/lib/mpkg/bin/\fR, defaults to Debian
-\fBunstable\fR (\fBsid\fR) for APT\-compatible dependency resolution, converts
-every downloaded or local \fB.deb\fR archive into \fB.mck\fR before running it,
-supports parallel downloads, multilib by default, simple Bash source build
-recipes, custom install roots, and PackageKit spawned backend integration.
+apt, dpkg, rpm, pacman, awk, python3, or host curl/wget. It bundles its own
+private \fBcurl\fR and \fBwget\fR inside \fI/usr/lib/mpkg/bin/\fR, defaults
+to Debian \fBunstable\fR (\fBsid\fR) for APT\-compatible dependency resolution,
+converts every downloaded or local \fB.deb\fR archive into \fB.mck\fR before
+running it, supports parallel downloads, multilib by default, simple Bash
+source build recipes, custom install roots, and PackageKit spawned backend
+integration.
 .SH OPTIONS
 .TP
 .B \-b \fIpkg|file.deb|file.mck\fR...
@@ -2364,7 +2475,7 @@ if [[ -e /usr/local/bin/mpkg ]]; then
 fi
 
 # --- Summary ------------------------------------------------------------------
-info "System-wide installation complete! (mpkg v1.4.0)"
+info "System-wide installation complete! (mpkg v1.5.0)"
 echo ""
 echo "  Binary:          ${BIN_PATH}"
 echo "  Private curl:    ${MPKG_CURL}"
