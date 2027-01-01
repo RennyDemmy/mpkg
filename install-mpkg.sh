@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# install-mpkg.sh - System-Wide Installer for mpkg
-# Installs mpkg into /usr/bin, /etc/mpkg, /var/lib/mpkg, /var/cache/mpkg,
-# /srv/mpkg-user, Bash completions, man page, and PackageKit helper.
-# Defaults to Debian unstable (sid) for dependency resolution.
-# Converts every downloaded/local .deb to .mck before installing/running it.
-# Zero dependency on apt, dpkg, rpm, pacman, or any other package manager.
+# install-mpkg.sh - System-Wide LFS-Friendly Installer
+# - Bootstraps its OWN curl & wget into /usr/lib/mpkg/bin/ WITHOUT requiring
+#   host curl, wget, or python3 (uses pure-Bash /dev/tcp + openssl s_client).
+# - /usr/bin/mpkg exclusively uses /usr/lib/mpkg/bin/{curl,wget}.
+# - Defaults to Debian unstable (sid) for dependency resolution.
+# - Converts every downloaded/local .deb to .mck before installing/running it.
+# - Zero dependency on apt, dpkg, rpm, pacman, or any other package manager.
 # ==============================================================================
 set -Eeuo pipefail
 umask 022
@@ -13,8 +14,19 @@ umask 022
 UNINSTALL=0
 CREATE_USER_REPO=1
 ENABLE_DEBIAN=1
+REINSTALL_TOOLS=0
+SKIP_WGET=0
+CURL_TAR=""
+WGET_TAR=""
+
+CURL_VER="8.24.0"
+WGET_VER="1.25.0"
 
 BIN_PATH="/usr/bin/mpkg"
+MPKG_LIB_DIR="/usr/lib/mpkg"
+MPKG_BIN_DIR="${MPKG_LIB_DIR}/bin"
+MPKG_CURL="${MPKG_BIN_DIR}/curl"
+MPKG_WGET="${MPKG_BIN_DIR}/wget"
 SHARE_DIR="/usr/share/mpkg"
 EXAMPLE_DIR="${SHARE_DIR}/examples"
 COMPLETION_DIR="/usr/share/bash-completion/completions"
@@ -39,18 +51,26 @@ Usage: sudo $0 [options]
 Options:
   --no-user-repo      Skip creating ${USER_REPO_DIR}
   --no-debian         Do not enable Debian unstable repo in ${ETC_DIR}/repos.conf
-  --uninstall         Remove system-wide mpkg installation (keeps /etc/mpkg & /var/lib/mpkg)
+  --skip-wget         Only install private curl (skip building private wget)
+  --reinstall-tools   Force re-download/rebuild of private curl and wget
+  --curl-tar=/path    Use a local static-curl .tar.xz or curl source tarball (offline)
+  --wget-tar=/path    Use a local GNU wget source tarball (offline)
+  --uninstall         Remove system-wide mpkg & private curl/wget (keeps /etc/mpkg & /var/lib/mpkg)
   -h, --help          Show this help message
 EOF
 }
 
 while (( $# > 0 )); do
     case "$1" in
-        --no-user-repo) CREATE_USER_REPO=0; shift ;;
-        --no-debian)    ENABLE_DEBIAN=0; shift ;;
-        --uninstall)    UNINSTALL=1; shift ;;
-        -h|--help)      usage; exit 0 ;;
-        *)              die "Unknown option: $1 (see --help)" ;;
+        --no-user-repo)    CREATE_USER_REPO=0; shift ;;
+        --no-debian)       ENABLE_DEBIAN=0; shift ;;
+        --skip-wget)       SKIP_WGET=1; shift ;;
+        --reinstall-tools) REINSTALL_TOOLS=1; shift ;;
+        --curl-tar=*)      CURL_TAR="${1#--curl-tar=}"; shift ;;
+        --wget-tar=*)      WGET_TAR="${1#--wget-tar=}"; shift ;;
+        --uninstall)       UNINSTALL=1; shift ;;
+        -h|--help)         usage; exit 0 ;;
+        *)                 die "Unknown option: $1 (see --help)" ;;
     esac
 done
 
@@ -61,31 +81,30 @@ fi
 
 # --- Uninstall Mode -----------------------------------------------------------
 if (( UNINSTALL == 1 )); then
-    info "Removing system-wide mpkg files..."
+    info "Removing system-wide mpkg files and private curl/wget..."
     rm -f "$BIN_PATH" "$COMPLETION_PATH" "$MAN_PATH" "$PK_HELPER_PATH"
-    rm -rf "$SHARE_DIR" "$PK_HELPER_DIR"
+    rm -rf "$SHARE_DIR" "$PK_HELPER_DIR" "$MPKG_LIB_DIR"
     info "Uninstall complete."
     info "Preserved user data/config: ${ETC_DIR}, ${DB_DIR}, ${CACHE_DIR}, ${USER_REPO_DIR}"
     exit 0
 fi
 
-# --- Check Base Utilities (no package managers) -------------------------------
-info "Checking required base utilities..."
+# --- Check Base Utilities (NO curl, wget, python3, or package managers) -------
+info "Checking LFS base utilities..."
 missing=()
-for cmd in bash ar tar awk sed grep find sort sha256sum gzip; do
+for cmd in bash ar tar awk sed grep find sort sha256sum gzip head tr cat; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
 done
-if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-    missing+=("curl (or wget)")
-fi
 if (( ${#missing[@]} > 0 )); then
     die "Missing required base tools: ${missing[*]}"
 fi
 if ! command -v xz >/dev/null 2>&1; then
-    warn "'xz' not found (optional). Install xz-utils for faster Debian Packages.xz fetching; falling back to Packages.gz."
+    warn "'xz' not found (optional). Needed to unpack .tar.xz static-curl archives or Debian Packages.xz."
+fi
+if ! command -v openssl >/dev/null 2>&1; then
+    warn "'openssl' not found (optional). Plain HTTP bootstrap still works via /dev/tcp; HTTPS bootstrap needs openssl."
 fi
 
-# Detect default multilib Debian arch pair for repos.conf
 detect_debian_arches() {
     case "$(uname -m)" in
         x86_64)              printf 'amd64 i386\n' ;;
@@ -98,10 +117,188 @@ detect_debian_arches() {
 }
 DEBIAN_ARCHES="$(detect_debian_arches)"
 
+detect_static_curl_arch() {
+    case "$(uname -m)" in
+        x86_64)              printf 'x86_64\n' ;;
+        aarch64|arm64)       printf 'aarch64\n' ;;
+        armv7l|armv7*)       printf 'armv7\n' ;;
+        armv5*)              printf 'armv5\n' ;;
+        i386|i486|i586|i686) printf 'i686\n' ;;
+        riscv64)             printf 'riscv64\n' ;;
+        *)                   printf '\n' ;;
+    esac
+}
+
+# --- Pure-Bash Bootstrap Downloader (NO host curl / wget / python3) -----------
+# Uses private /usr/lib/mpkg/bin/curl if already present, otherwise falls back
+# to pure-Bash /dev/tcp (HTTP) and openssl s_client -quiet -ign_eof (HTTPS).
+bootstrap_http_get() {
+    local url="$1" dest="$2" depth="${3:-0}"
+    (( depth < 8 )) || { warn "Too many redirects while fetching: $url"; return 1; }
+
+    local proto rest hostport path host port
+    proto="${url%%://*}"
+    rest="${url#*://}"
+    if [[ "$rest" == */* ]]; then
+        hostport="${rest%%/*}"
+        path="/${rest#*/}"
+    else
+        hostport="$rest"
+        path="/"
+    fi
+    if [[ "$hostport" == *:* ]]; then
+        host="${hostport%%:*}"
+        port="${hostport#*:}"
+    else
+        host="$hostport"
+        [[ "$proto" == "https" ]] && port="443" || port="80"
+    fi
+
+    local tmp_resp
+    tmp_resp="$(mktemp /tmp/mpkg.boot.XXXXXX)"
+    local req="GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: mpkg-bootstrap/1.4\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+
+    if [[ "$proto" == "http" ]]; then
+        if ! { exec 3<>"/dev/tcp/${host}/${port}"; } 2>/dev/null; then
+            rm -f "$tmp_resp"
+            warn "TCP connection failed to ${host}:${port} (Bash built with --enable-net-redirections?)"
+            return 1
+        fi
+        printf '%b' "$req" >&3
+        cat <&3 > "$tmp_resp"
+        exec 3<&- 3>&-
+    elif [[ "$proto" == "https" ]]; then
+        if ! command -v openssl >/dev/null 2>&1; then
+            rm -f "$tmp_resp"
+            warn "Cannot fetch HTTPS URL without openssl: $url"
+            return 1
+        fi
+        printf '%b' "$req" | openssl s_client -quiet -ign_eof -connect "${host}:${port}" -servername "$host" > "$tmp_resp" 2>/dev/null || true
+    else
+        rm -f "$tmp_resp"
+        warn "Unsupported URL scheme: $proto"
+        return 1
+    fi
+
+    if [[ ! -s "$tmp_resp" ]]; then
+        rm -f "$tmp_resp"
+        warn "Empty response from ${host}:${port}"
+        return 1
+    fi
+
+    local status_line code location="" chunked=0 line key val
+    LC_ALL=C exec 3<"$tmp_resp"
+    if ! LC_ALL=C IFS= read -r -u 3 status_line; then
+        exec 3<&-
+        rm -f "$tmp_resp"
+        return 1
+    fi
+    status_line="${status_line%$'\r'}"
+    code="$(printf '%s' "$status_line" | awk '{print $2}')"
+
+    while LC_ALL=C IFS= read -r -u 3 line; do
+        line="${line%$'\r'}"
+        [[ -z "$line" ]] && break
+        key="$(printf '%s' "${line%%:*}" | tr '[:upper:]' '[:lower:]')"
+        val="${line#*:}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        case "$key" in
+            location)          location="$val" ;;
+            transfer-encoding) [[ "$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')" == *chunked* ]] && chunked=1 ;;
+        esac
+    done
+
+    case "$code" in
+        301|302|303|307|308)
+            exec 3<&-
+            rm -f "$tmp_resp"
+            [[ -n "$location" ]] || { warn "Redirect ($code) missing Location header"; return 1; }
+            if [[ "$location" == /* ]]; then
+                location="${proto}://${hostport}${location}"
+            elif [[ "$location" != http://* && "$location" != https://* ]]; then
+                location="${proto}://${hostport}/${location}"
+            fi
+            bootstrap_http_get "$location" "$dest" $((depth + 1))
+            return $?
+            ;;
+        200)
+            if (( chunked == 1 )); then
+                : > "$dest"
+                local hex_len chunk_len crlf
+                while LC_ALL=C IFS= read -r -u 3 hex_len; do
+                    hex_len="${hex_len%$'\r'}"
+                    hex_len="${hex_len%%;*}"
+                    hex_len="${hex_len#"${hex_len%%[![:space:]]*}"}"
+                    hex_len="${hex_len%"${hex_len##*[![:space:]]}"}"
+                    [[ -z "$hex_len" ]] && continue
+                    chunk_len=$(( 16#$hex_len ))
+                    (( chunk_len == 0 )) && break
+                    LC_ALL=C head -c "$chunk_len" <&3 >> "$dest" || break
+                    LC_ALL=C IFS= read -r -u 3 crlf || true
+                done
+            else
+                cat <&3 > "$dest"
+            fi
+            exec 3<&-
+            rm -f "$tmp_resp"
+            [[ -s "$dest" ]]
+            return $?
+            ;;
+        *)
+            exec 3<&-
+            rm -f "$tmp_resp"
+            warn "HTTP error fetching $url: ${status_line:-unknown}"
+            return 1
+            ;;
+    esac
+}
+
+# Resolves a Location redirect header (used to discover latest static-curl tag)
+bootstrap_redirect_url() {
+    local url="$1"
+    local proto rest hostport path host port
+    proto="${url%%://*}"
+    rest="${url#*://}"
+    hostport="${rest%%/*}"
+    path="/${rest#*/}"
+    host="${hostport%%:*}"
+    port="443"
+    [[ "$proto" == "http" ]] && port="80"
+    [[ "$hostport" == *:* ]] && port="${hostport#*:}"
+
+    local req="HEAD ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: mpkg-bootstrap/1.4\r\nConnection: close\r\n\r\n"
+    local hdrs=""
+    if [[ "$proto" == "https" ]] && command -v openssl >/dev/null 2>&1; then
+        hdrs="$(printf '%b' "$req" | openssl s_client -quiet -ign_eof -connect "${host}:${port}" -servername "$host" 2>/dev/null || true)"
+    elif [[ "$proto" == "http" ]]; then
+        if { exec 3<>"/dev/tcp/${host}/${port}"; } 2>/dev/null; then
+            printf '%b' "$req" >&3
+            hdrs="$(cat <&3 || true)"
+            exec 3<&- 3>&-
+        fi
+    fi
+    printf '%s\n' "$hdrs" | awk 'BEGIN{IGNORECASE=1} /^location:/{sub(/^[^:]+:[[:space:]]*/,""); sub(/\r$/,""); print; exit}'
+}
+
+bootstrap_download() {
+    local url="$1" dest="$2"
+    if [[ "$url" == file://* ]]; then
+        cp -f "${url#file://}" "$dest"
+        return $?
+    fi
+    if [[ -x "$MPKG_CURL" ]]; then
+        "$MPKG_CURL" -fSLsS --retry 2 --connect-timeout 20 -o "$dest" "$url" && [[ -s "$dest" ]]
+        return $?
+    fi
+    bootstrap_http_get "$url" "$dest"
+}
+
 # --- Create System Directories ------------------------------------------------
 info "Creating system directories..."
 install -d -m 0755 -o root -g root \
     /usr/bin \
+    "$MPKG_LIB_DIR" \
+    "$MPKG_BIN_DIR" \
     "$SHARE_DIR" \
     "$EXAMPLE_DIR" \
     "$COMPLETION_DIR" \
@@ -117,22 +314,198 @@ if (( CREATE_USER_REPO == 1 )); then
     install -d -m 0755 -o root -g root "$USER_REPO_DIR"
 fi
 
+# --- Bootstrap Private curl -> /usr/lib/mpkg/bin/curl -------------------------
+install_private_curl() {
+    if (( REINSTALL_TOOLS == 0 )) && [[ -x "$MPKG_CURL" ]] && "$MPKG_CURL" --version >/dev/null 2>&1; then
+        info "Private curl already installed: $MPKG_CURL"
+        return 0
+    fi
+
+    local work archive="" curl_arch tag src_dir
+    work="$(mktemp -d /tmp/mpkg.curl.XXXXXX)"
+    trap 'rm -rf "$work"' RETURN
+
+    if [[ -n "$CURL_TAR" ]]; then
+        [[ -f "$CURL_TAR" ]] || die "Provided --curl-tar not found: $CURL_TAR"
+        archive="$CURL_TAR"
+        info "Using local curl archive: $archive"
+    else
+        curl_arch="$(detect_static_curl_arch)"
+        archive="${work}/curl.tar.xz"
+        if [[ -n "$curl_arch" ]] && command -v xz >/dev/null 2>&1; then
+            local static_url="https://github.com/stunnel/static-curl/releases/download/${CURL_VER}/curl-linux-${curl_arch}-musl-${CURL_VER}.tar.xz"
+            info "Downloading private static curl (${curl_arch}) -> ${MPKG_CURL}"
+            if ! bootstrap_download "$static_url" "$archive"; then
+                info "Pinned static-curl ${CURL_VER} unavailable, checking latest release tag..."
+                local loc
+                loc="$(bootstrap_redirect_url "https://github.com/stunnel/static-curl/releases/latest" || true)"
+                tag="${loc##*/}"
+                if [[ -n "$tag" && "$tag" != "latest" ]]; then
+                    static_url="https://github.com/stunnel/static-curl/releases/download/${tag}/curl-linux-${curl_arch}-musl-${tag}.tar.xz"
+                    info "Downloading static curl ${tag}..."
+                    bootstrap_download "$static_url" "$archive" || rm -f "$archive"
+                else
+                    rm -f "$archive"
+                fi
+            fi
+        fi
+
+        # Fallback: build official curl from source (works on pure LFS with gcc + make!)
+        if [[ ! -s "$archive" ]]; then
+            if command -v gcc >/dev/null 2>&1 && command -v make >/dev/null 2>&1; then
+                info "Static curl download unavailable — downloading official curl source to build privately..."
+                archive="${work}/curl-src.tar.gz"
+                bootstrap_download "http://curl.se/download/curl-${CURL_VER}.tar.gz" "$archive" || \
+                    bootstrap_download "https://curl.se/download/curl-${CURL_VER}.tar.gz" "$archive" || \
+                    die "Failed to download curl (both static binary and source). Try passing --curl-tar=/path."
+            else
+                die "Could not download static curl, and gcc/make are unavailable to build from source."
+            fi
+        fi
+    fi
+
+    mkdir -p "$work/extract"
+    tar -xf "$archive" -C "$work/extract"
+
+    # Prebuilt static archive contains a single `curl` binary
+    if [[ -f "$work/extract/curl" && ! -f "$work/extract/configure" ]]; then
+        install -m 0755 -o root -g root "$work/extract/curl" "$MPKG_CURL"
+    else
+        src_dir="$(find "$work/extract" -mindepth 1 -maxdepth 2 -name 'configure' -printf '%h\n' | head -n1)"
+        [[ -n "$src_dir" ]] || die "Unrecognized curl archive layout: $archive"
+        command -v gcc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 || \
+            die "gcc and make are required to compile curl from source"
+        info "Compiling private curl into ${MPKG_LIB_DIR}..."
+        local jobs
+        jobs="$(nproc 2>/dev/null || printf '2')"
+        (
+            cd "$src_dir"
+            if ./configure --prefix="$MPKG_LIB_DIR" --disable-static --with-openssl --without-libpsl >/tmp/mpkg-curl-cfg.log 2>&1; then
+                make -j"$jobs" >/tmp/mpkg-curl-build.log 2>&1
+                make install >/dev/null 2>&1
+            elif ./configure --prefix="$MPKG_LIB_DIR" --disable-static --without-ssl --without-libpsl >/tmp/mpkg-curl-cfg.log 2>&1; then
+                warn "Built private curl without SSL headers (install openssl headers + --reinstall-tools for HTTPS)."
+                make -j"$jobs" >/tmp/mpkg-curl-build.log 2>&1
+                make install >/dev/null 2>&1
+            else
+                tail -n 20 /tmp/mpkg-curl-cfg.log >&2 || true
+                die "curl configure failed (see /tmp/mpkg-curl-cfg.log)"
+            fi
+        )
+    fi
+
+    [[ -x "$MPKG_CURL" ]] || die "Private curl binary missing after install: $MPKG_CURL"
+    info "Private curl ready: $("$MPKG_CURL" --version | head -n1)"
+}
+
+# --- Bootstrap Private wget -> /usr/lib/mpkg/bin/wget -------------------------
+install_private_wget() {
+    if (( SKIP_WGET == 1 )); then
+        info "Skipping private wget (--skip-wget)."
+        return 0
+    fi
+    if (( REINSTALL_TOOLS == 0 )) && [[ -x "$MPKG_WGET" ]] && "$MPKG_WGET" --version >/dev/null 2>&1; then
+        info "Private wget already installed: $MPKG_WGET"
+        return 0
+    fi
+
+    if [[ -z "$WGET_TAR" ]] && { ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; }; then
+        warn "gcc/make not found — skipping private wget build (private static curl is installed and active)."
+        return 0
+    fi
+
+    local work archive src_dir
+    work="$(mktemp -d /tmp/mpkg.wget.XXXXXX)"
+    trap 'rm -rf "$work"' RETURN
+
+    if [[ -n "$WGET_TAR" ]]; then
+        [[ -f "$WGET_TAR" ]] || die "Provided --wget-tar not found: $WGET_TAR"
+        archive="$WGET_TAR"
+        info "Using local wget archive: $archive"
+    else
+        archive="${work}/wget-${WGET_VER}.tar.gz"
+        info "Downloading GNU wget ${WGET_VER} source -> private build in ${MPKG_LIB_DIR}"
+        if ! bootstrap_download "http://ftp.gnu.org/gnu/wget/wget-${WGET_VER}.tar.gz" "$archive"; then
+            bootstrap_download "https://ftp.gnu.org/gnu/wget/wget-${WGET_VER}.tar.gz" "$archive" || \
+            bootstrap_download "https://ftpmirror.gnu.org/gnu/wget/wget-${WGET_VER}.tar.gz" "$archive" || {
+                warn "Failed to download GNU wget source — continuing with private curl only."
+                return 0
+            }
+        fi
+    fi
+
+    mkdir -p "$work/extract"
+    tar -xf "$archive" -C "$work/extract"
+
+    # Handle prebuilt wget binary if someone supplied one via --wget-tar
+    if [[ -f "$work/extract/wget" && ! -f "$work/extract/configure" ]]; then
+        install -m 0755 -o root -g root "$work/extract/wget" "$MPKG_WGET"
+        info "Private wget ready: $("$MPKG_WGET" --version | head -n1)"
+        return 0
+    fi
+
+    src_dir="$(find "$work/extract" -mindepth 1 -maxdepth 2 -name 'configure' -printf '%h\n' | head -n1)"
+    if [[ -z "$src_dir" ]]; then
+        warn "Could not find configure script in wget tarball — continuing with private curl only."
+        return 0
+    fi
+
+    command -v gcc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 || {
+        warn "gcc/make not available — skipping private wget build."
+        return 0
+    }
+
+    info "Compiling private wget into ${MPKG_LIB_DIR}..."
+    local jobs ssl_opt=""
+    jobs="$(nproc 2>/dev/null || printf '2')"
+    (
+        cd "$src_dir"
+        if ./configure --prefix="$MPKG_LIB_DIR" --sysconfdir="$ETC_DIR" --disable-nls --without-libpsl --with-ssl=openssl >/tmp/mpkg-wget-cfg.log 2>&1; then
+            ssl_opt="openssl"
+        elif ./configure --prefix="$MPKG_LIB_DIR" --sysconfdir="$ETC_DIR" --disable-nls --without-libpsl --with-ssl=gnutls >/tmp/mpkg-wget-cfg.log 2>&1; then
+            ssl_opt="gnutls"
+        elif ./configure --prefix="$MPKG_LIB_DIR" --sysconfdir="$ETC_DIR" --disable-nls --without-libpsl --with-ssl=no >/tmp/mpkg-wget-cfg.log 2>&1; then
+            ssl_opt="none"
+        else
+            tail -n 15 /tmp/mpkg-wget-cfg.log >&2 || true
+            exit 1
+        fi
+        make -j"$jobs" >/tmp/mpkg-wget-build.log 2>&1
+        make install >/dev/null 2>&1
+        info "Private wget built (ssl=${ssl_opt})"
+    ) || {
+        warn "Private wget build failed (see /tmp/mpkg-wget-*.log) — continuing with private curl only."
+        return 0
+    }
+
+    if [[ -x "$MPKG_WGET" ]]; then
+        info "Private wget ready: $("$MPKG_WGET" --version | head -n1)"
+    fi
+}
+
+install_private_curl
+install_private_wget
+
 # --- Install mpkg Binary ------------------------------------------------------
 info "Installing mpkg -> ${BIN_PATH}"
 cat > "$BIN_PATH" <<'__MPKG_SCRIPT__'
 #!/usr/bin/env bash
 # ==============================================================================
 # mpkg - Standalone Pure-Bash Package Management System
-# Zero dependency on apt, dpkg, pacman, rpm, or any other package manager.
+# Uses ONLY its own private curl/wget in /usr/lib/mpkg/bin/ (not host tools).
+# Zero dependency on apt, dpkg, pacman, rpm, python3, or host curl/wget.
 # Defaults to Debian unstable (sid) for dependency resolution.
 # Converts every downloaded or local .deb file to .mck before running it.
-# Uses only standard POSIX/GNU tools: bash, ar, tar, awk, sed, grep, find,
-# sha256sum, gzip (optional: xz, zstd), curl (or wget).
 # ==============================================================================
 set -Eeuo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 SEP=$'\x1f'
+
+# Private isolated downloaders installed by install-mpkg.sh
+MPKG_LIB_DIR="/usr/lib/mpkg"
+MPKG_CURL="${MPKG_LIB_DIR}/bin/curl"
+MPKG_WGET="${MPKG_LIB_DIR}/bin/wget"
 
 # --- Defaults -----------------------------------------------------------------
 INSTALL_DIR="/"
@@ -162,7 +535,7 @@ mktmpdir() {
 }
 
 safe_filename() {
-    printf '%s' "$1" | sed 's|[/:|[:space:]]|-|g'
+    printf '%s' "$1" | sed 's#[/:|[:space:]]#-#g'
 }
 
 trim() {
@@ -241,11 +614,12 @@ check_tools() {
     for t in ar tar awk sed grep find sort sha256sum gzip; do
         command -v "$t" >/dev/null 2>&1 || missing+=("$t")
     done
-    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-        missing+=("curl (or wget)")
+    # Strictly require mpkg's OWN curl/wget (never host system's)
+    if [[ ! -x "$MPKG_CURL" && ! -x "$MPKG_WGET" ]]; then
+        missing+=("${MPKG_CURL} (or ${MPKG_WGET}) — re-run install-mpkg.sh")
     fi
     if (( ${#missing[@]} > 0 )); then
-        die "Missing required base utility: ${missing[*]}"
+        die "Missing required tool: ${missing[*]}"
     fi
 }
 
@@ -452,17 +826,21 @@ convert_deb_quiet() {
     [[ -s "$abs_dst" ]]
 }
 
-# --- Download Engine (Parallel, auto-converts .deb -> .mck on download) -------
+# --- Download Engine (Uses ONLY /usr/lib/mpkg/bin/{curl,wget}) ----------------
 download_one() {
     local url="$1" dest="$2" expected_sha="${3:-}"
     local tmp="${dest}.part"
 
     if [[ "$url" == file://* ]]; then
         cp -f "${url#file://}" "$tmp" || { rm -f "$tmp"; return 1; }
-    elif command -v curl >/dev/null 2>&1; then
-        curl -fSLsS --retry 2 --connect-timeout 15 -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+    elif [[ -x "$MPKG_CURL" ]]; then
+        "$MPKG_CURL" -fSLsS --retry 2 --connect-timeout 15 -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+    elif [[ -x "$MPKG_WGET" ]]; then
+        "$MPKG_WGET" -T 15 -t 2 -nv -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
     else
-        wget -T 15 -t 2 -nv -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+        warn "No private mpkg curl/wget available in ${MPKG_LIB_DIR}/bin"
+        rm -f "$tmp"
+        return 1
     fi
 
     if [[ -n "$expected_sha" ]]; then
@@ -545,7 +923,7 @@ parallel_download() {
     return "$failed"
 }
 
-# Tries Packages.xz -> Packages.gz -> Packages for a single repo index directory
+# Tries Packages.xz -> Packages.gz -> Packages using ONLY private curl/wget
 download_index_one() {
     local base_idx="$1" dest_raw="$2" label="$3"
     base_idx="${base_idx%/}"
@@ -569,15 +947,15 @@ download_index_one() {
                 info "Fetched index: $label ($u)"
                 return 0
             fi
-        elif command -v curl >/dev/null 2>&1; then
-            if curl -fSLsS --retry 2 --connect-timeout 15 -o "$tmp" "$u" 2>>"$errlog" && [[ -s "$tmp" ]]; then
+        elif [[ -x "$MPKG_CURL" ]]; then
+            if "$MPKG_CURL" -fSLsS --retry 2 --connect-timeout 15 -o "$tmp" "$u" 2>>"$errlog" && [[ -s "$tmp" ]]; then
                 mv -f "$tmp" "$dest_raw"
                 rm -f "$errlog"
                 info "Fetched index: $label ($u)"
                 return 0
             fi
-        else
-            if wget -T 15 -t 2 -nv -O "$tmp" "$u" 2>>"$errlog" && [[ -s "$tmp" ]]; then
+        elif [[ -x "$MPKG_WGET" ]]; then
+            if "$MPKG_WGET" -T 15 -t 2 -nv -O "$tmp" "$u" 2>>"$errlog" && [[ -s "$tmp" ]]; then
                 mv -f "$tmp" "$dest_raw"
                 rm -f "$errlog"
                 info "Fetched index: $label ($u)"
@@ -704,12 +1082,6 @@ cmd_repo_list() {
     ' "$REPO_CONF"
 }
 
-# Accepts flexible formats:
-#   --repo-add main sid http://deb.debian.org/debian unstable main
-#   --repo-add main sid http://deb.debian.org/debian unstable "main contrib non-free" "amd64 i386"
-#   --repo-add main sid http://deb.debian.org/debian/dists/unstable/main
-#   --repo-add main sid http://deb.debian.org/debian/dists/unstable/main/binary-amd64
-#   --repo-add main sid "deb http://deb.debian.org/debian unstable main"
 cmd_repo_add() {
     local rtype="${1:-}" name="${2:-}" url="${3:-}"
     shift 3 2>/dev/null || true
@@ -722,7 +1094,6 @@ cmd_repo_add() {
     url="$(trim "$url")"
     local suite="" comp="" arches=""
 
-    # Support quoted APT sources.list line: "deb [options] http://... suite comp..."
     if [[ "$url" == deb\ * ]]; then
         local line="${url#deb }"
         line="$(printf '%s' "$line" | sed -E 's/^\[[^]]*\][[:space:]]*//')"
@@ -731,7 +1102,6 @@ cmd_repo_add() {
         suite="${1:-}"
         shift || true
         if (( $# > 0 )); then
-            # Distinguish trailing arches from components
             local extra_comps=() extra_arches=() tok
             for tok in "$@"; do
                 local sub
@@ -748,11 +1118,9 @@ cmd_repo_add() {
         fi
     fi
 
-    # Strip trailing /Packages(.xz|.gz)? if user pasted an index file URL directly
-    url="$(printf '%s' "$url" | sed -E 's|/Packages(\.(xz|gz|bz2|zst))?$||')"
+    url="$(printf '%s' "$url" | sed -E 's#/Packages(\.(xz|gz|bz2|zst))?$##')"
     url="${url%/}"
 
-    # Auto-parse full /dists/<suite>/<component>/binary-<arch> URLs
     if [[ "$url" == */dists/* ]]; then
         local base_part="${url%%/dists/*}"
         local rest="${url#*/dists/}"
@@ -767,7 +1135,6 @@ cmd_repo_add() {
         fi
     fi
 
-    # Default suite if omitted: Debian mirrors default to unstable, others to flat "/"
     if [[ -z "$suite" ]]; then
         if [[ "$url" =~ debian\.org/debian$ || "$url" =~ /debian$ ]]; then
             suite="unstable"
@@ -856,9 +1223,9 @@ cmd_repo_upload() {
         cmd_repo_index "$target"
         info "Uploaded $(basename "$pkgfile") to local user repo $target"
     else
-        command -v curl >/dev/null 2>&1 || die "curl required for remote HTTP upload"
+        [[ -x "$MPKG_CURL" ]] || die "Private curl (${MPKG_CURL}) required for remote HTTP upload"
         local url="${target%/}/$(basename "$pkgfile")"
-        curl -fSLsS -T "$pkgfile" "$url" || die "Failed to upload to $url"
+        "$MPKG_CURL" -fSLsS -T "$pkgfile" "$url" || die "Failed to upload to $url"
         info "Uploaded $(basename "$pkgfile") to $url"
     fi
 }
@@ -879,7 +1246,7 @@ cmd_repo_update() {
 
         name="$(safe_filename "$(trim "${name:-repo}")")"
         url="$(trim "${url:-}")"
-        url="$(printf '%s' "$url" | sed -E 's|/Packages(\.(xz|gz|bz2|zst))?$||')"
+        url="$(printf '%s' "$url" | sed -E 's#/Packages(\.(xz|gz|bz2|zst))?$##')"
         url="${url%/}"
         [[ -z "$url" ]] && continue
 
@@ -1692,6 +2059,7 @@ cmd_pk_spawn() {
 usage() {
     cat <<EOF
 mpkg v${VERSION} - Standalone pure-Bash package manager
+(Uses private ${MPKG_BIN_DIR}/{curl,wget})
 
 Usage:
   mpkg -b <pkg|file.deb|file.mck>...   Binary install (converts .deb -> .mck, pulls Debian unstable deps)
@@ -1840,7 +2208,6 @@ EOF
     fi
     chmod 0644 "${ETC_DIR}/repos.conf"
 elif (( ENABLE_DEBIAN == 1 )); then
-    # Migrate older default Debian stable entries to Debian unstable
     if grep -Eq '^main\|debian-(main|updates|security)\|.*\|(stable|stable-updates|stable-security)\|' "${ETC_DIR}/repos.conf"; then
         info "Migrating old default Debian stable repos -> Debian unstable (sid)"
         tmp_conf="$(mktemp)"
@@ -1907,7 +2274,7 @@ chmod 0644 "$COMPLETION_PATH"
 # --- Install System Man Page --------------------------------------------------
 info "Installing man page -> ${MAN_PATH}"
 gzip -c > "$MAN_PATH" <<'__MAN_EOF__'
-.TH MPKG 1 "2027" "mpkg 1.3.0" "System Commands"
+.TH MPKG 1 "2027" "mpkg 1.4.0" "System Commands"
 .SH NAME
 mpkg \- standalone pure\-Bash package management system
 .SH SYNOPSIS
@@ -1916,7 +2283,8 @@ mpkg \- standalone pure\-Bash package management system
 .SH DESCRIPTION
 .B mpkg
 is a standalone package manager written in pure Bash with no dependency on
-apt, dpkg, rpm, pacman, or any other package manager. It defaults to Debian
+apt, dpkg, rpm, pacman, python3, or host curl/wget. It bundles its own private
+\fBcurl\fR and \fBwget\fR inside \fI/usr/lib/mpkg/bin/\fR, defaults to Debian
 \fBunstable\fR (\fBsid\fR) for APT\-compatible dependency resolution, converts
 every downloaded or local \fB.deb\fR archive into \fB.mck\fR before running it,
 supports parallel downloads, multilib by default, simple Bash source build
@@ -1960,6 +2328,12 @@ Set parallel download worker count (default: 4).
 Convert a \fB.deb\fR archive into \fB.mck\fR (defaults to the same directory as \fIin.deb\fR).
 .SH FILES
 .TP
+.I /usr/lib/mpkg/bin/curl
+Private isolated curl binary used exclusively by mpkg.
+.TP
+.I /usr/lib/mpkg/bin/wget
+Private isolated wget binary used exclusively by mpkg.
+.TP
 .I /etc/mpkg/repos.conf
 System\-wide repository configuration (Debian unstable and user repos).
 .TP
@@ -1990,9 +2364,11 @@ if [[ -e /usr/local/bin/mpkg ]]; then
 fi
 
 # --- Summary ------------------------------------------------------------------
-info "System-wide installation complete! (mpkg v1.3.0)"
+info "System-wide installation complete! (mpkg v1.4.0)"
 echo ""
 echo "  Binary:          ${BIN_PATH}"
+echo "  Private curl:    ${MPKG_CURL}"
+[[ -x "$MPKG_WGET" ]] && echo "  Private wget:    ${MPKG_WGET}"
 echo "  Config:          ${ETC_DIR}/repos.conf"
 echo "  Database:        ${DB_DIR}"
 echo "  Cache (.mck):    ${CACHE_DIR}"
@@ -2006,11 +2382,10 @@ echo ""
 echo "Quick test:"
 echo "  mpkg --repo-list"
 echo "  sudo mpkg -u                        # fetches Debian unstable + user repo indexes"
-echo "  sudo mpkg -b htop                   # downloads .deb, converts to .mck, then installs"
+echo "  sudo mpkg -b htop                   # downloads .deb via private curl, converts to .mck, installs"
 echo ""
-echo "Adding extra main repos (all formats work):"
-echo "  sudo mpkg --repo-add main sid-contrib http://deb.debian.org/debian unstable \"contrib non-free\""
-echo "  sudo mpkg --repo-add main custom http://deb.debian.org/debian/dists/unstable/main"
+echo "Offline LFS options:"
+echo "  sudo $0 --curl-tar=/path/to/curl.tar.xz --wget-tar=/path/to/wget.tar.gz"
 echo ""
 echo "To uninstall:"
 echo "  sudo $0 --uninstall"
