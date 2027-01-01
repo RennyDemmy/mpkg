@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# install-mpkg.sh - System-Wide Installer for mpkg v1.3.0
+# install-mpkg.sh - System-Wide Installer for mpkg
 # Installs mpkg into /usr/bin, /etc/mpkg, /var/lib/mpkg, /var/cache/mpkg,
 # /srv/mpkg-user, Bash completions, man page, and PackageKit helper.
 # Defaults to Debian unstable (sid) for dependency resolution.
