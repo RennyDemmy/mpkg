@@ -2,3 +2,7 @@ curl -fSL -o "$LFS/mpkg/curl.tar.xz" \
   "https://github.com/stunnel/static-curl/releases/download/8.24.0/curl-linux-x86_64-musl-8.24.0.tar.xz"
 curl -fSL -o "$LFS/mpkg/wget.tar.gz" \
   "https://ftp.gnu.org/gnu/wget/wget-1.25.0.tar.gz"
+
+  ./install-mpkg.sh --curl-tar=/mpkg/curl.tar.xz --wget-tar=/mpkg/wget.tar.gz
+hash -r
+mpkg --help
